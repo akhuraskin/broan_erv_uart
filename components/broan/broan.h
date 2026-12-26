@@ -1,6 +1,7 @@
 #pragma once
 
 #include "esphome.h"
+#include <algorithm>
 #include <deque>
 #include <map>
 #include "esphome/core/component.h"
@@ -68,8 +69,8 @@ enum BroanFieldType
 
 enum BroanCFMMode
 {
-	Input = 1 >> 0,
-	Output = 1 >> 1,
+	Input = 1 << 0,
+	Output = 1 << 1,
 	Both = BroanCFMMode::Input | BroanCFMMode::Output,
 };
 
@@ -159,6 +160,7 @@ struct BroanField_t
 
 	uint32_t m_unPollRate = UPDATE_RATE_SLOW;
 	uint32_t m_unLastUpdate = 0;
+	bool m_bHasValue = false;
 
 	// Totally safe blind copy of the incoming value.
 	BroanField_t copyForUpdate(BroanFieldTypes auto const &newVal) const
@@ -363,7 +365,9 @@ private:
 	void writeRegisters( const std::vector<BroanField_t> &values );
 
 	float remap(float flIn, float flInMin, float flInMax, float flOutMin, float flOutMax) {
-  		return (flIn - flInMin) * (flOutMax - flOutMin) / (flInMax - flInMin) + flOutMin;
+		if (flInMax == flInMin)
+			return flOutMin;
+		return (flIn - flInMin) * (flOutMax - flOutMin) / (flInMax - flInMin) + flOutMin;
 	}
 
 	BroanField_t* lookupField( uint8_t opcodeHigh, uint8_t opcodeLow );

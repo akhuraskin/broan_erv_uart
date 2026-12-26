@@ -10,7 +10,7 @@ void BroanComponent::setup()
 	Component::setup();
 	//esp_log_level_set("broan", ESP_LOG_DEBUG);
 
-	m_vecHeader.reserve(5);
+	m_vecHeader.resize(5);
 
 	for( int i=0; i<BroanField::MAX_FIELDS; i++ )
 		m_vecFields[i].markDirty();
@@ -152,6 +152,8 @@ bool BroanComponent::readMessage()
 	if (checksum != expected_checksum)
 	{
 		ESP_LOGE("broan", "Checksum mismatch: got %02X, expected %02X", checksum, expected_checksum);
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
 		return false;
 	}
 
@@ -159,6 +161,8 @@ bool BroanComponent::readMessage()
 	if (footer != 0x04)
 	{
 		ESP_LOGE("broan", "Missing 0x04 footer, incomplete read??");
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
 		return false;
 	}
 
@@ -190,6 +194,12 @@ void esp_log_vector_hex(const char* tag, const std::vector<uint8_t>& message) {
 
 void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::vector<uint8_t>& message)
 {
+	if (message.empty())
+	{
+		ESP_LOGW("broan", "Ignoring empty message");
+		return;
+	}
+
 	if( target == m_nServerAddress )
 	{
 		if( message[0] == 0x03 )
@@ -236,7 +246,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 		case 0x41:
 		{
 			// set register ACK, mark all fields dirty
-			for( int i=1; i<message.size(); i+=2)
+			for( size_t i=1; i + 1 < message.size(); i+=2)
 			{
 				BroanField_t *pField = lookupField(message[i], message[i+1]);
 				if( !pField )
@@ -276,7 +286,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 void BroanComponent::replyIfAllowed()
 {
 	uint32_t time = millis();
-	if( m_nLastHadControl + CONTROL_TIMEOUT < time )
+	if( time - m_nLastHadControl > CONTROL_TIMEOUT )
 	{
 		ESP_LOGW("broan","ERV has not yielded control in over %ims, communication has likely failed. Please restart the device.", CONTROL_TIMEOUT);
 		m_bERVReady = false;
@@ -325,7 +335,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 
 	std::string strBuf;
 
-    while (i < message.size())
+    while (i + 3 <= message.size())
     {
         uint8_t nOpcodeHigh = message[i++];
         uint8_t nOpcodeLow  = message[i++];
@@ -333,31 +343,47 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 		size_t len = message[i++];
 		uint32_t nDataPos = i;
 
+		if (nDataPos + len > message.size())
+		{
+			ESP_LOGW("broan", "Truncated field %02X%02X (len %zu, remaining %zu)", nOpcodeHigh, nOpcodeLow, len, message.size() - nDataPos);
+			break;
+		}
+
 		i += len;
 
 		uint32_t unField = lookupFieldIndex(nOpcodeHigh, nOpcodeLow);
 		if( unField == INVALID_FIELD )
-			continue;
-
-		BroanField_t *pField = &m_vecFields[unField];
-		if( !pField )
 		{
 			handleUnknownField(nOpcodeHigh, nOpcodeLow, len, nDataPos, message);
 			continue;
 		}
 
+		BroanField_t *pField = &m_vecFields[unField];
+
 		switch( pField->m_nType )
 		{
-			case BroanFieldType::String: 
+			case BroanFieldType::String:
 				strBuf.assign( reinterpret_cast<const char*>(message.data() + nDataPos), len );
+				pField->m_bHasValue = true;
 			break;
-			default: 
+			default:
+			{
+				if (len > sizeof(pField->m_value.m_rgBytes))
+				{
+					ESP_LOGW("broan", "Field %02X%02X unexpected length %zu (> 4), skipping", nOpcodeHigh, nOpcodeLow, len);
+					continue;
+				}
 				uint32_t oldVal = pField->m_value.m_nValue;
+				bool bHadValue = pField->m_bHasValue;
+				pField->m_value.m_nValue = 0;
 				for (size_t b = 0; b < len; ++b)
 					pField->m_value.m_rgBytes[b] = static_cast<char>(message[nDataPos+b]);
-			
-				if( oldVal == pField->m_value.m_nValue )
+				pField->m_bHasValue = true;
+
+				if( bHadValue && oldVal == pField->m_value.m_nValue )
 					continue;
+			}
+			break;
 		}
 
 		
@@ -467,7 +493,9 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 
 				float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
 				float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
-				float flAdjusted = remap( pField->m_value.m_flValue, flMin, flMax, 0.f, 100.f );
+				if( flMin <= 0.f || flMax <= flMin )
+					continue;
+				float flAdjusted = std::clamp( remap( pField->m_value.m_flValue, flMin, flMax, 0.f, 100.f ), 0.f, 100.f );
 				fan_speed_number_->publish_state(flAdjusted);
 			}
 			break;
@@ -496,11 +524,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 			break;
 			case BroanField::FirmwareVersion: 
 			{
-				if( !firmware_version_text_sensor_ )
+				if( !firmware_version_text_sensor_ || strBuf.size() < 3 )
 						continue;
 
-				char buf[12];
-				snprintf( buf, sizeof(buf), "%u.%u.%u", strBuf[0], strBuf[1], strBuf[2] );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "%u.%u.%u",
+					static_cast<uint8_t>(strBuf[0]),
+					static_cast<uint8_t>(strBuf[1]),
+					static_cast<uint8_t>(strBuf[2]) );
 				
 				firmware_version_text_sensor_->publish_state(buf);
 			}
@@ -513,11 +544,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 			break;
 			case BroanField::HardwareRevision: 
 			{
-				if( !hardware_revision_text_sensor_ )
+				if( !hardware_revision_text_sensor_ || strBuf.size() < 3 )
 						continue;
 				
-				char buf[12];
-				snprintf( buf, sizeof(buf), "%u.%u.%u", strBuf[0], strBuf[1], strBuf[2] );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "%u.%u.%u",
+					static_cast<uint8_t>(strBuf[0]),
+					static_cast<uint8_t>(strBuf[1]),
+					static_cast<uint8_t>(strBuf[2]) );
 
 				hardware_revision_text_sensor_->publish_state(buf);
 			}
