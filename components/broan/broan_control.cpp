@@ -30,11 +30,19 @@ void BroanComponent::setFanMode( std::string mode )
 	else if( mode == "ovr" )
 	{
 		ESP_LOGW("broan", "Ignoring manual selection of 'ovr' mode (hardware override only)");
+#ifdef USE_SELECT
+		if (fan_mode_select_ && m_vecFields[FanMode].m_bHasValue)
+			fan_mode_select_->publish_state(fanModeToString(m_vecFields[FanMode].m_value.m_chValue));
+#endif
 		return;
 	}
 	else
 	{
 		ESP_LOGW("broan", "Ignoring unknown fan mode '%s'", mode.c_str());
+#ifdef USE_SELECT
+		if (fan_mode_select_ && m_vecFields[FanMode].m_bHasValue)
+			fan_mode_select_->publish_state(fanModeToString(m_vecFields[FanMode].m_value.m_chValue));
+#endif
 		return;
 	}
 

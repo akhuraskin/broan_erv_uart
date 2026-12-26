@@ -1,6 +1,11 @@
 #pragma once
 
-#include "esphome.h"
+#include "esphome/core/defines.h"
+#include "esphome/core/component.h"
+#include "esphome/core/gpio.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -11,7 +16,6 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-#include "esphome/core/component.h"
 
 #ifdef USE_SELECT
 #include "esphome/components/select/select.h"
@@ -171,6 +175,7 @@ struct BroanField_t
 	uint32_t m_unLastUpdate = 0;
 	bool m_bHasValue = false;
 	bool m_bDirty = false;
+	bool m_bValid = true;
 
 	BroanField_t copyForUpdate(BroanFieldTypes auto const &newVal) const
 	{
@@ -187,9 +192,11 @@ struct BroanField_t
 		{
 			ESP_LOGE("broan", "Type mismatch in copyForUpdate for %02X%02X (field type %u, sizeof(T)=%zu)",
 				m_nOpcodeHigh, m_nOpcodeLow, m_nType, sizeof(T));
+			copy.m_bValid = false;
 			return copy;
 		}
 
+		copy.m_bValid = true;
 		std::memcpy(copy.m_value.m_rgBytes, &newVal, sizeof(T));
 		return copy;
 	}
@@ -379,7 +386,7 @@ private:
 	bool readHeader();
 	bool readMessage();
 	void handleMessage(uint8_t sender, uint8_t target, const std::vector<uint8_t>& message);
-	void send(const std::vector<uint8_t>& msg);
+	bool send(const std::vector<uint8_t>& msg);
 	uint8_t calculateChecksum(uint8_t sender, uint8_t receiver, const std::vector<uint8_t>& message);
 	void replyIfAllowed();
 	void runTasks();
@@ -395,9 +402,10 @@ private:
 
 	BroanField_t* lookupField( uint8_t opcodeHigh, uint8_t opcodeLow );
 	uint32_t lookupFieldIndex( uint8_t opcodeHigh, uint8_t opcodeLow );
-	void handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
+	void handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
 
 	bool queueMessage(const std::vector<uint8_t>& message);
+	std::string fanModeToString( uint8_t code );
 	std::string activeModeToString( uint32_t code );
 
 

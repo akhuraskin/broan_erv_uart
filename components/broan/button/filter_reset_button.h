@@ -3,8 +3,6 @@
 #include "esphome/components/button/button.h"
 #include "../broan.h"
 
-class BroanComponent;
-
 namespace esphome {
 namespace broan {
 

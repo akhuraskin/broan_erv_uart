@@ -3,6 +3,8 @@
 namespace esphome {
 namespace broan {
 
+static const char *const TAG = "broan";
+
 
 void BroanComponent::setup()
 {
@@ -58,7 +60,9 @@ bool BroanComponent::readHeader()
 	{
 		if (millis() - m_unHeaderTime > FRAME_TIMEOUT)
 		{
-			ESP_LOGW("broan", "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], available());
+			ESP_LOGW(TAG, "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], available());
+			if (m_vecHeader.size() >= 2 && m_vecHeader[1] == m_nClientAddress && m_bExpectingReply)
+				m_bExpectingReply = false;
 			m_bHaveHeader = false;
 			m_vecHeader.clear();
 		}
@@ -66,6 +70,11 @@ bool BroanComponent::readHeader()
 		{
 			return true;
 		}
+	}
+	else if (!m_vecHeader.empty() && millis() - m_unHeaderTime > FRAME_TIMEOUT)
+	{
+		ESP_LOGW(TAG, "Partial header timeout (%zu bytes), resyncing", m_vecHeader.size());
+		m_vecHeader.clear();
 	}
 
 	int budget = 64;
@@ -79,19 +88,23 @@ bool BroanComponent::readHeader()
 			if (!read_byte(&byte))
 				return false;
 			--budget;
-			if (m_vecHeader.empty() && byte != 0x01)
+			if (m_vecHeader.empty())
 			{
-				if (dropped == 0)
-					firstDropped = byte;
-				++dropped;
-				continue;
+				if (byte != 0x01)
+				{
+					if (dropped == 0)
+						firstDropped = byte;
+					++dropped;
+					continue;
+				}
+				m_unHeaderTime = millis();
 			}
 			m_vecHeader.push_back(byte);
 		}
 
 		if (dropped > 0)
 		{
-			ESP_LOGW("broan", "Alignment: Skipped %d unexpected byte(s) before 0x01 (first: %02X)", dropped, firstDropped);
+			ESP_LOGW(TAG, "Alignment: Skipped %d unexpected byte(s) before 0x01 (first: %02X)", dropped, firstDropped);
 			dropped = 0;
 		}
 
@@ -105,12 +118,14 @@ bool BroanComponent::readHeader()
 			return true;
 		}
 
-		ESP_LOGW("broan", "Alignment: Unexpected %02X %02X %02X %02X %02X",
+		ESP_LOGW(TAG, "Alignment: Unexpected %02X %02X %02X %02X %02X",
 			m_vecHeader[0], m_vecHeader[1], m_vecHeader[2], m_vecHeader[3], m_vecHeader[4]);
 		// Slide window by 1 byte instead of discarding bytes that may contain a valid 0x01 start
 		m_vecHeader.erase(m_vecHeader.begin());
 		while (!m_vecHeader.empty() && m_vecHeader[0] != 0x01)
 			m_vecHeader.erase(m_vecHeader.begin());
+		if (!m_vecHeader.empty())
+			m_unHeaderTime = millis();
 		--budget;
 	}
 
@@ -128,18 +143,24 @@ void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
 
 	for( const BroanField_t &value : values )
 	{
-		if (value.m_nType == BroanFieldType::String)
+		if (!value.m_bValid)
 		{
-			ESP_LOGW("broan", "Skipping write for String field %02X%02X", value.m_nOpcodeHigh, value.m_nOpcodeLow);
+			ESP_LOGE(TAG, "Skipping invalid register write for %02X%02X", value.m_nOpcodeHigh, value.m_nOpcodeLow);
 			continue;
+		}
+		uint8_t len = 0;
+		switch (value.m_nType)
+		{
+			case BroanFieldType::Byte: len = 0x01; break;
+			case BroanFieldType::Int:
+			case BroanFieldType::Float: len = 0x04; break;
+			case BroanFieldType::Void: len = 0x00; break;
+			default:
+				ESP_LOGW(TAG, "Skipping write for non-writable field %02X%02X (type %u)", value.m_nOpcodeHigh, value.m_nOpcodeLow, value.m_nType);
+				continue;
 		}
 		message.push_back( value.m_nOpcodeHigh );
 		message.push_back( value.m_nOpcodeLow );
-		uint8_t len = 0;
-		if (value.m_nType == BroanFieldType::Byte)
-			len = 0x01;
-		else if (value.m_nType == BroanFieldType::Int || value.m_nType == BroanFieldType::Float)
-			len = 0x04;
 		message.push_back( len );
 		for( int i=0; i<len; i++ )
 			message.push_back( static_cast<uint8_t>(value.m_value.m_rgBytes[i]) );
@@ -324,13 +345,15 @@ void BroanComponent::replyIfAllowed()
 	uint32_t time = millis();
 	if( time - m_nLastHadControl > CONTROL_TIMEOUT )
 	{
-		ESP_LOGW("broan","ERV has not yielded control in over %ims, communication has likely failed. Please restart the device.", CONTROL_TIMEOUT);
+		ESP_LOGW(TAG,"ERV has not yielded control in over %ims, communication has likely failed. Please restart the device.", CONTROL_TIMEOUT);
 		m_bERVReady = false;
 		m_bHaveControl = false;
 		m_bExpectingReply = false;
 		m_bHaveHeader = false;
 		m_vecHeader.clear();
 		m_vecSendQueue.clear();
+		for( int i=0; i<BroanField::MAX_FIELDS; i++ )
+			m_vecFields[i].markDirty();
 		m_nLastHadControl = time;
 	}
 
@@ -339,10 +362,13 @@ void BroanComponent::replyIfAllowed()
 
 	if( m_vecSendQueue.size() > 0 )
 	{
-		send( m_vecSendQueue.front() );
+		bool sent = send( m_vecSendQueue.front() );
 		m_vecSendQueue.pop_front();
-		m_bExpectingReply = true;
-		m_bHaveSentMessage = true;
+		if (sent)
+		{
+			m_bExpectingReply = true;
+			m_bHaveSentMessage = true;
+		}
 		return;
 	}
 
@@ -454,24 +480,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !fan_mode_select_ )
 					continue;
 
-				std::string strMode;
-				switch( pField->m_value.m_chValue )
-				{
-					case BroanFanMode::Ovr: strMode = "ovr"; break;
-					case BroanFanMode::Intermittent: strMode = "int"; break;
-					case BroanFanMode::Min: strMode = "min"; break;
-					case BroanFanMode::Max: strMode = "max"; break;
-					case BroanFanMode::Manual: strMode = "manual"; break;
-					case BroanFanMode::Turbo: strMode = "turbo"; break;
-					case BroanFanMode::Humidity: strMode = "humidity"; break;
-					case BroanFanMode::Recirculate: strMode = "recirculate"; break;
-					case BroanFanMode::Smart: strMode = "smart"; break;
-					case BroanFanMode::Auto: strMode = "auto"; break;
-
-					default: strMode = "off"; break;
-				}
-
-				fan_mode_select_->publish_state( strMode );
+				fan_mode_select_->publish_state( fanModeToString(pField->m_value.m_chValue) );
 			}
 			break;
 #endif
@@ -487,8 +496,8 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !filter_life_sensor_ )
 					continue;
 
-				// Seconds -> Days
-				filter_life_sensor_->publish_state(static_cast<float>(pField->m_value.m_nValue) / 86400.0f );
+				// Seconds -> Days (signed cast handles overdue negative values safely)
+				filter_life_sensor_->publish_state(static_cast<float>(static_cast<int32_t>(pField->m_value.m_nValue)) / 86400.0f );
 			break;
 
 			case BroanField::TemperatureIn:
@@ -539,7 +548,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 #endif	
 #ifdef USE_NUMBER
 			case BroanField::TargetHumidityA:
-				if( !humidity_setpoint_number_ )
+				if( !humidity_setpoint_number_ || !std::isfinite(pField->m_value.m_flValue) )
 					continue;
 				humidity_setpoint_number_->publish_state(pField->m_value.m_flValue);
 			break;
@@ -666,19 +675,19 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 		switch( pField->m_nType )
 		{
 			case BroanFieldType::Byte:
-				ESP_LOGD("broan","%02X%02X is now Byte %02X", nOpcodeHigh, nOpcodeLow, pField->m_value.m_chValue );
+				ESP_LOGD(TAG,"%02X%02X is now Byte %02X", nOpcodeHigh, nOpcodeLow, pField->m_value.m_chValue );
 				break;
 			case BroanFieldType::Int:
-				ESP_LOGD("broan","%02X%02X is now Int %i", nOpcodeHigh, nOpcodeLow, pField->m_value.m_nValue );
+				ESP_LOGD(TAG,"%02X%02X is now Int %u", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(pField->m_value.m_nValue) );
 				break;
 			case BroanFieldType::Float:
-				ESP_LOGD("broan","%02X%02X is now Float %f", nOpcodeHigh, nOpcodeLow, pField->m_value.m_flValue );
+				ESP_LOGD(TAG,"%02X%02X is now Float %f", nOpcodeHigh, nOpcodeLow, pField->m_value.m_flValue );
 				break;
 			case BroanFieldType::Void:
-				ESP_LOGD("broan","%02X%02X is not set", nOpcodeHigh, nOpcodeLow );
+				ESP_LOGD(TAG,"%02X%02X is not set", nOpcodeHigh, nOpcodeLow );
 				break;
 			case BroanFieldType::String:
-				ESP_LOGD("broan","%02X%02X is now %s", nOpcodeHigh, nOpcodeLow, strBuf.c_str() );
+				ESP_LOGD(TAG,"%02X%02X is now %s", nOpcodeHigh, nOpcodeLow, strBuf.c_str() );
 				break;
 		}
     }
@@ -705,7 +714,7 @@ void BroanComponent::publishFanSpeed()
 #endif
 }
 
-void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message )
+void BroanComponent::handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message )
 {
 #ifdef SCAN_UNKNOWN
 	uint16_t kv = ( nOpcodeHigh << 8 ) | nOpcodeLow;
@@ -722,13 +731,13 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 
 
 			if( len == 4)
-				ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i -->  %f / %i", nOpcodeHigh, nOpcodeLow,
-					copy.m_value.m_flValue, copy.m_value.m_nValue,
-					m_vecFieldData[kv].m_value.m_flValue, m_vecFieldData[kv].m_value.m_nValue ) ;
+				ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %f / %u -->  %f / %u", nOpcodeHigh, nOpcodeLow,
+					copy.m_value.m_flValue, static_cast<unsigned>(copy.m_value.m_nValue),
+					m_vecFieldData[kv].m_value.m_flValue, static_cast<unsigned>(m_vecFieldData[kv].m_value.m_nValue) ) ;
 			else if (len == 1)
-				ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i -->  %f / %i", nOpcodeHigh, nOpcodeLow,
-					copy.m_value.m_flValue, copy.m_value.m_nValue,
-					m_vecFieldData[kv].m_value.m_flValue, m_vecFieldData[kv].m_value.m_nValue ) ;
+				ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %u --> %u", nOpcodeHigh, nOpcodeLow,
+					static_cast<unsigned>(copy.m_value.m_chValue),
+					static_cast<unsigned>(m_vecFieldData[kv].m_value.m_chValue) ) ;
 		}
 	}
 	else
@@ -744,11 +753,11 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 
 
 		if( len == 4)
-			ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i", nOpcodeHigh, nOpcodeLow, newField.m_value.m_flValue, newField.m_value.m_nValue );
+			ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %f / %u", nOpcodeHigh, nOpcodeLow, newField.m_value.m_flValue, static_cast<unsigned>(newField.m_value.m_nValue) );
 		else if( len == 1 )
-			ESP_LOGD("broan","%02X%02X field is unmapped. Value: %i", nOpcodeHigh, nOpcodeLow, newField.m_value.m_chValue);
+			ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %u", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(newField.m_value.m_chValue));
 		else if( len == 0 )
-			ESP_LOGD("broan","%02X%02X field is unmapped (void/empty)", nOpcodeHigh, nOpcodeLow);
+			ESP_LOGD(TAG,"%02X%02X field is unmapped (void/empty)", nOpcodeHigh, nOpcodeLow);
 		else
 		{
 			char hex[64];
@@ -757,7 +766,7 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 			for (size_t b = 0; b < shown && pos + 3 < sizeof(hex); ++b)
 				pos += snprintf(hex + pos, sizeof(hex) - pos, b ? " %02X" : "%02X", message[i + b]);
 			hex[pos] = '\0';
-			ESP_LOGD("broan","%02X%02X has unhandled field length %u: %s%s", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(len), hex, len > shown ? " ..." : "");
+			ESP_LOGD(TAG,"%02X%02X has unhandled field length %u: %s%s", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(len), hex, len > shown ? " ..." : "");
 		}
 #ifdef SCAN_UNKNOWN
 		m_vecFieldData[kv] = newField;
@@ -767,13 +776,13 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 
 }
 
-void BroanComponent::send(const std::vector<uint8_t>& vecMessage)
+bool BroanComponent::send(const std::vector<uint8_t>& vecMessage)
 {
 #ifndef LISTEN_ONLY
 	if (vecMessage.size() > 255)
 	{
-		ESP_LOGE("broan", "Refusing to send oversized message (%zu bytes)", vecMessage.size());
-		return;
+		ESP_LOGE(TAG, "Refusing to send oversized message (%zu bytes)", vecMessage.size());
+		return false;
 	}
 
 	std::vector<uint8_t> frame;
@@ -795,6 +804,9 @@ void BroanComponent::send(const std::vector<uint8_t>& vecMessage)
 
  	if(flow_control_pin_)
     	flow_control_pin_->digital_write(false);
+	return true;
+#else
+	return false;
 #endif
 }
 
@@ -834,6 +846,10 @@ void BroanComponent::runTasks()
 
 	if( m_bERVReady )
 	{
+		// Leave headroom for user control writes (e.g. 3-step resetFilter) and avoid log/alloc churn when queue is full
+		if (m_vecSendQueue.size() >= MAX_SEND_QUEUE - 4)
+			return;
+
 		//ESP_LOGD("broan", "Reading values" );
 
 		std::vector<unsigned char> vecRequest;
@@ -924,6 +940,24 @@ void BroanComponent::runTasks()
 
 	}
 #endif
+}
+
+std::string BroanComponent::fanModeToString( uint8_t code )
+{
+	switch( code )
+	{
+		case BroanFanMode::Ovr: return "ovr";
+		case BroanFanMode::Intermittent: return "int";
+		case BroanFanMode::Min: return "min";
+		case BroanFanMode::Max: return "max";
+		case BroanFanMode::Manual: return "manual";
+		case BroanFanMode::Turbo: return "turbo";
+		case BroanFanMode::Humidity: return "humidity";
+		case BroanFanMode::Recirculate: return "recirculate";
+		case BroanFanMode::Smart: return "smart";
+		case BroanFanMode::Auto: return "auto";
+		default: return "off";
+	}
 }
 
 std::string BroanComponent::activeModeToString( uint32_t code )
