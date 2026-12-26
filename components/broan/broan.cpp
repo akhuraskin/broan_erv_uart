@@ -69,19 +69,30 @@ bool BroanComponent::readHeader()
 	}
 
 	int budget = 64;
-	while (budget-- > 0)
+	int dropped = 0;
+	uint8_t firstDropped = 0;
+	while (budget > 0)
 	{
-		while (m_vecHeader.size() < 5 && available() > 0)
+		while (budget > 0 && m_vecHeader.size() < 5 && available() > 0)
 		{
 			uint8_t byte = 0;
 			if (!read_byte(&byte))
 				return false;
+			--budget;
 			if (m_vecHeader.empty() && byte != 0x01)
 			{
-				ESP_LOGW("broan", "Alignment: Unexpected %02X in position 0", byte);
+				if (dropped == 0)
+					firstDropped = byte;
+				++dropped;
 				continue;
 			}
 			m_vecHeader.push_back(byte);
+		}
+
+		if (dropped > 0)
+		{
+			ESP_LOGW("broan", "Alignment: Skipped %d unexpected byte(s) before 0x01 (first: %02X)", dropped, firstDropped);
+			dropped = 0;
 		}
 
 		if (m_vecHeader.size() < 5)
@@ -100,6 +111,7 @@ bool BroanComponent::readHeader()
 		m_vecHeader.erase(m_vecHeader.begin());
 		while (!m_vecHeader.empty() && m_vecHeader[0] != 0x01)
 			m_vecHeader.erase(m_vecHeader.begin());
+		--budget;
 	}
 
 	return false;
@@ -738,7 +750,15 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 		else if( len == 0 )
 			ESP_LOGD("broan","%02X%02X field is unmapped (void/empty)", nOpcodeHigh, nOpcodeLow);
 		else
-			ESP_LOGD("broan","%02X%02X has unhandled field length %i: %s", nOpcodeHigh, nOpcodeLow, len, format_hex_pretty(message.data() + i, len).c_str() );
+		{
+			char hex[64];
+			size_t pos = 0;
+			size_t shown = std::min<size_t>(len, 16);
+			for (size_t b = 0; b < shown && pos + 3 < sizeof(hex); ++b)
+				pos += snprintf(hex + pos, sizeof(hex) - pos, b ? " %02X" : "%02X", message[i + b]);
+			hex[pos] = '\0';
+			ESP_LOGD("broan","%02X%02X has unhandled field length %u: %s%s", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(len), hex, len > shown ? " ..." : "");
+		}
 #ifdef SCAN_UNKNOWN
 		m_vecFieldData[kv] = newField;
 #endif
