@@ -57,7 +57,7 @@ async def to_code(config):
 
     if fan_speed_config := config.get(CONF_FAN_SPEED):
         n = await number.new_number(
-            fan_speed_config, min_value=0, max_value=100, step=10
+            fan_speed_config, min_value=0, max_value=100, step=1
         )
         await cg.register_parented(n, config[CONF_BROAN_ID])
         cg.add(broan_component.set_fan_speed_number(n))
