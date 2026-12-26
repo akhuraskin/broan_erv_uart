@@ -100,6 +100,9 @@ bool BroanComponent::readHeader()
 
 void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
 {
+	if (values.empty())
+		return;
+
 	std::vector<uint8_t> message;
 
 	message.push_back(0x40); // Write
@@ -290,6 +293,8 @@ void BroanComponent::replyIfAllowed()
 	{
 		ESP_LOGW("broan","ERV has not yielded control in over %ims, communication has likely failed. Please restart the device.", CONTROL_TIMEOUT);
 		m_bERVReady = false;
+		m_bHaveControl = false;
+		m_bExpectingReply = false;
 		m_nLastHadControl = time;
 	}
 
@@ -487,17 +492,9 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 
 			// @todo: We don't support unbalanced values here currently....
 			case BroanField::CFMIn_Medium:
-			{
-				if( !fan_speed_number_ )
-					continue;
-
-				float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
-				float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
-				if( flMin <= 0.f || flMax <= flMin )
-					continue;
-				float flAdjusted = std::clamp( remap( pField->m_value.m_flValue, flMin, flMax, 0.f, 100.f ), 0.f, 100.f );
-				fan_speed_number_->publish_state(flAdjusted);
-			}
+			case BroanField::CFMIn_Min:
+			case BroanField::CFMIn_Max:
+				publishFanSpeed();
 			break;
 
 			case BroanField::IntModeDuration:
@@ -633,6 +630,28 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
     }
 }
 
+void BroanComponent::publishFanSpeed()
+{
+#ifdef USE_NUMBER
+	if( !fan_speed_number_ )
+		return;
+	if( !m_vecFields[CFMIn_Medium].m_bHasValue || !m_vecFields[CFMIn_Min].m_bHasValue || !m_vecFields[CFMIn_Max].m_bHasValue )
+		return;
+
+	float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
+	float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
+	if( !(flMin > 0.f && flMax > flMin) )
+		return;
+
+	float flMed = m_vecFields[CFMIn_Medium].m_value.m_flValue;
+	if( std::isnan(flMed) )
+		return;
+
+	float flAdjusted = std::clamp( remap( flMed, flMin, flMax, 0.f, 100.f ), 0.f, 100.f );
+	fan_speed_number_->publish_state(flAdjusted);
+#endif
+}
+
 void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message )
 {
 #ifdef SCAN_UNKNOWN
@@ -640,6 +659,7 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 	if( m_vecFieldData.contains( kv ) )
 	{
 		BroanField_t copy = m_vecFieldData[ kv ];
+		m_vecFieldData[kv].m_value.m_nValue = 0;
 
 		for (size_t b = 0; b < len && b < 4; ++b)
 			m_vecFieldData[kv].m_value.m_rgBytes[b] = static_cast<char>(message[i+b]);
@@ -661,7 +681,7 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 	else
 #endif
 	{
-		BroanField_t newField;
+		BroanField_t newField{};
 		newField.m_nOpcodeHigh = nOpcodeHigh;
 		newField.m_nOpcodeLow = nOpcodeLow;
 		newField.m_nType = len == 4 ? BroanFieldType::Float : BroanFieldType::Byte;
@@ -674,8 +694,10 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 			ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i", nOpcodeHigh, nOpcodeLow, newField.m_value.m_flValue, newField.m_value.m_nValue );
 		else if( len == 1 )
 			ESP_LOGD("broan","%02X%02X field is unmapped. Value: %i", nOpcodeHigh, nOpcodeLow, newField.m_value.m_chValue);
+		else if( len == 0 )
+			ESP_LOGD("broan","%02X%02X field is unmapped (void/empty)", nOpcodeHigh, nOpcodeLow);
 		else
-			ESP_LOGD("broan","%02X%02X has unhandled field length %i: %s", nOpcodeHigh, nOpcodeLow, len, format_hex_pretty(&message[i], len).c_str() );
+			ESP_LOGD("broan","%02X%02X has unhandled field length %i: %s", nOpcodeHigh, nOpcodeLow, len, format_hex_pretty(message.data() + i, len).c_str() );
 #ifdef SCAN_UNKNOWN
 		m_vecFieldData[kv] = newField;
 #endif

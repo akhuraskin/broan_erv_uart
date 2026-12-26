@@ -48,7 +48,7 @@ void BroanComponent::setFanSpeed( float input )
 	//return;
 	float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
 	float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
-	if( flMin <= 0.f || flMax <= flMin )
+	if( !(flMin > 0.f && flMax > flMin) )
 	{
 		ESP_LOGE("broan","Failed to set fan speed: Invalid min/max state");
 		return;
