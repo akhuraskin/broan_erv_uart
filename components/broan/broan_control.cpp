@@ -25,13 +25,18 @@ void BroanComponent::setFanMode( std::string mode )
 		value = BroanFanMode::Smart;
 	else if( mode == "auto" )
 		value = BroanFanMode::Auto;
+	else if( mode == "off" )
+		value = BroanFanMode::Off;
 	else if( mode == "ovr" )
 	{
 		ESP_LOGW("broan", "Ignoring manual selection of 'ovr' mode (hardware override only)");
 		return;
 	}
 	else
-		value = BroanFanMode::Off;
+	{
+		ESP_LOGW("broan", "Ignoring unknown fan mode '%s'", mode.c_str());
+		return;
+	}
 
 
 	std::vector<BroanField_t> vecFields;
@@ -45,10 +50,19 @@ void BroanComponent::setFanMode( std::string mode )
 
 void BroanComponent::setFanSpeed( float input )
 {
-	//return;
+	if (!std::isfinite(input))
+	{
+		ESP_LOGW("broan", "Ignoring non-finite fan speed");
+		return;
+	}
+	if (!m_vecFields[CFMIn_Min].m_bHasValue || !m_vecFields[CFMIn_Max].m_bHasValue)
+	{
+		ESP_LOGE("broan","Failed to set fan speed: Min/max CFM not yet received");
+		return;
+	}
 	float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
 	float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
-	if( !(flMin > 0.f && flMax > flMin) )
+	if( !std::isfinite(flMin) || !std::isfinite(flMax) || !(flMin > 0.f && flMax > flMin) )
 	{
 		ESP_LOGE("broan","Failed to set fan speed: Invalid min/max state");
 		return;
@@ -71,6 +85,11 @@ void BroanComponent::setFanSpeed( float input )
 
 void BroanComponent::setFanSpeedCFM( BroanFanMode mode, BroanCFMMode direction, float flTargetCFM )
 {
+	if (!std::isfinite(flTargetCFM) || flTargetCFM <= 0.f)
+	{
+		ESP_LOGW("broan", "Ignoring invalid target CFM");
+		return;
+	}
 	std::vector<BroanField_t> vecFields;
 
 
@@ -123,6 +142,12 @@ void BroanComponent::setFanSpeedCFM( BroanFanMode mode, BroanCFMMode direction, 
 // and if all this is necessary.
 void BroanComponent::resetFilter()
 {
+	if (m_vecSendQueue.size() + 3 > MAX_SEND_QUEUE)
+	{
+		ESP_LOGW("broan", "Queue too full (%zu/%d) for 3-step filter reset, skipping", m_vecSendQueue.size(), MAX_SEND_QUEUE);
+		return;
+	}
+
 	uint32_t unNewFilterLife = FILTER_LIFE_MAX;
 
 	std::vector<BroanField_t> vecStage;
@@ -163,6 +188,12 @@ void BroanComponent::setHumidityControl( bool enable ) {
 }
 
 void BroanComponent::setHumiditySetpoint( float humidity ) {
+	if (!std::isfinite(humidity))
+	{
+		ESP_LOGW("broan", "Ignoring non-finite humidity setpoint");
+		return;
+	}
+	humidity = std::clamp(humidity, 0.f, 100.f);
 	std::vector<BroanField_t> vecFields;
 
 	vecFields.push_back( m_vecFields[TargetHumidityA].copyForUpdate( humidity ) );
@@ -175,12 +206,17 @@ void BroanComponent::setHumiditySetpoint( float humidity ) {
 }
 
 void BroanComponent::setCurrentHumidity( float humidity ) {
+	if (!std::isfinite(humidity))
+	{
+		ESP_LOGW("broan_control", "Ignoring non-finite current humidity");
+		return;
+	}
+	humidity = std::clamp(humidity, 0.f, 100.f);
 	std::vector<BroanField_t> vecFields;
   
 	ESP_LOGI("broan_control", "Set current humidity: %0.1f%%", humidity);
 
 	vecFields.push_back( m_vecFields[ControllerHumidity].copyForUpdate( humidity ) );
-	m_vecFields[ControllerHumidity].markDirty();
 
 	writeRegisters( vecFields );
 }
@@ -191,7 +227,7 @@ void BroanComponent::setIntermittentPeriod( uint32_t period ) {
 	// S -> MS
 	//period *= 1000;
   
-	ESP_LOGI("broan_control", "Set int period: %i", period);
+	ESP_LOGI("broan_control", "Set int period: %u", static_cast<unsigned>(period));
 
 	vecFields.push_back( m_vecFields[IntModeDuration].copyForUpdate( period ) );
 	m_vecFields[IntModeDuration].markDirty();

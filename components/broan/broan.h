@@ -2,8 +2,15 @@
 
 #include "esphome.h"
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <deque>
 #include <map>
+#include <string>
+#include <type_traits>
+#include <vector>
 #include "esphome/core/component.h"
 
 #ifdef USE_SELECT
@@ -37,6 +44,7 @@ namespace esphome {
 namespace broan {
 
 #define CONTROL_TIMEOUT 5000
+#define FRAME_TIMEOUT 250
 #define UPDATE_RATE 1000
 #define HEARTBEAT_RATE 10000
 
@@ -46,6 +54,7 @@ namespace broan {
 #define UPDATE_RATE_NEVER 0xFFFFFFFF
 
 #define MAX_REQUEST_SIZE 10
+#define MAX_SEND_QUEUE 20
 #define INVALID_FIELD 0xFFFFFF
 
 #define FILTER_LIFE_MAX 7884000
@@ -161,21 +170,33 @@ struct BroanField_t
 	uint32_t m_unPollRate = UPDATE_RATE_SLOW;
 	uint32_t m_unLastUpdate = 0;
 	bool m_bHasValue = false;
+	bool m_bDirty = false;
 
-	// Totally safe blind copy of the incoming value.
 	BroanField_t copyForUpdate(BroanFieldTypes auto const &newVal) const
 	{
+		static_assert(sizeof(float) == 4, "Expected 32-bit float");
 		BroanField_t copy = *this;
+		copy.m_value.m_nValue = 0;
 
-		size_t len = (m_nType == static_cast<uint8_t>(BroanFieldType::Byte)) ? 1 : 4;
-		std::memcpy(copy.m_value.m_rgBytes, &newVal, len);
+		using T = std::decay_t<decltype(newVal)>;
+		const bool validType =
+			(m_nType == static_cast<uint8_t>(BroanFieldType::Byte) && std::is_same_v<T, uint8_t>) ||
+			(m_nType == static_cast<uint8_t>(BroanFieldType::Int) && std::is_same_v<T, uint32_t>) ||
+			(m_nType == static_cast<uint8_t>(BroanFieldType::Float) && std::is_same_v<T, float>);
+		if (!validType)
+		{
+			ESP_LOGE("broan", "Type mismatch in copyForUpdate for %02X%02X (field type %u, sizeof(T)=%zu)",
+				m_nOpcodeHigh, m_nOpcodeLow, m_nType, sizeof(T));
+			return copy;
+		}
 
+		std::memcpy(copy.m_value.m_rgBytes, &newVal, sizeof(T));
 		return copy;
 	}
 
 	void markDirty()
 	{
-		m_unLastUpdate = millis() - m_unPollRate;
+		m_bDirty = true;
 	}
 
 };
@@ -330,6 +351,7 @@ private:
 
 	uint32_t m_nLastHadControl = 0;
 	uint32_t m_unLastHeartbeat = 0; // Next time to send heartbeat
+	uint32_t m_unHeaderTime = 0;
 
 	bool m_bERVReady = false;
 
@@ -375,8 +397,8 @@ private:
 	uint32_t lookupFieldIndex( uint8_t opcodeHigh, uint8_t opcodeLow );
 	void handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
 
-	void queueMessage(std::vector<uint8_t>& message);
-	std::string activeModeToString( int code );
+	bool queueMessage(const std::vector<uint8_t>& message);
+	std::string activeModeToString( uint32_t code );
 
 
 protected:

@@ -10,31 +10,29 @@ void BroanComponent::setup()
 	Component::setup();
 	//esp_log_level_set("broan", ESP_LOG_DEBUG);
 
-	m_vecHeader.resize(5);
+	m_vecHeader.clear();
+	m_vecHeader.reserve(5);
+	m_nLastHadControl = millis();
 
 	for( int i=0; i<BroanField::MAX_FIELDS; i++ )
 		m_vecFields[i].markDirty();
 
   	if(flow_control_pin_)
+	{
     	this->flow_control_pin_->setup();
-
-	// Initial state
-#ifdef USE_TEXT_SENSOR
-	if( warning_code_text_sensor_ )
-		warning_code_text_sensor_->publish_state("OK");
-	if( fault_code_text_sensor_ )
-		fault_code_text_sensor_->publish_state("OK");
-#endif
+		this->flow_control_pin_->digital_write(false);
+	}
 }
 
 
 void BroanComponent::loop()
 {
-	while ( true )
+	int maxFrames = 8;
+	while ( maxFrames-- > 0 )
 	{
 		if( !readHeader() ) break;
 		bool bRead = readMessage();
-		if( !bRead ) break;
+		if( !bRead && m_bHaveHeader ) break; // Waiting for remaining payload bytes
 	}
 
 	replyIfAllowed();
@@ -45,12 +43,7 @@ void BroanComponent::loop()
 void BroanComponent::dump_config()
 {
 	ESP_LOGCONFIG("broan", "Broan:");
-	if(flow_control_pin_)
-	{
-		char buffer[255];
-		this->flow_control_pin_->dump_summary( buffer, 255 );
-		ESP_LOGCONFIG("broan", "Flow Control Pin: %s", buffer );
-	}
+	LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
 }
 
 float BroanComponent::get_setup_priority() const
@@ -63,39 +56,53 @@ bool BroanComponent::readHeader()
 {
 	if( m_bHaveHeader )
 	{
-		//ESP_LOGD("broan", "Recycling header (good)");
-		return true;
-	}
-
-	if( available() < 5 )
-		return false;
-
-	for (uint8_t i = 0; i < 5; i++) {
-		m_vecHeader[i] = read();
-		if( i == 0 && m_vecHeader[i] != 0x01 )
+		if (millis() - m_unHeaderTime > FRAME_TIMEOUT)
 		{
-			ESP_LOGW("broan", "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
-			return false;
+			ESP_LOGW("broan", "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], available());
+			m_bHaveHeader = false;
+			m_vecHeader.clear();
 		}
-
-		if( i == 3 && m_vecHeader[i] != 0x01 )
+		else
 		{
-			ESP_LOGW("broan", "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
-			return false;
+			return true;
 		}
 	}
 
-	uint8_t head = m_vecHeader[0];
-	if ( m_vecHeader[1] > 32 || m_vecHeader[2] > 32 )
+	int budget = 64;
+	while (budget-- > 0)
 	{
+		while (m_vecHeader.size() < 5 && available() > 0)
+		{
+			uint8_t byte = 0;
+			if (!read_byte(&byte))
+				return false;
+			if (m_vecHeader.empty() && byte != 0x01)
+			{
+				ESP_LOGW("broan", "Alignment: Unexpected %02X in position 0", byte);
+				continue;
+			}
+			m_vecHeader.push_back(byte);
+		}
+
+		if (m_vecHeader.size() < 5)
+			return false;
+
+		if (m_vecHeader[0] == 0x01 && m_vecHeader[3] == 0x01 && m_vecHeader[1] <= 32 && m_vecHeader[2] <= 32)
+		{
+			m_bHaveHeader = true;
+			m_unHeaderTime = millis();
+			return true;
+		}
+
 		ESP_LOGW("broan", "Alignment: Unexpected %02X %02X %02X %02X %02X",
 			m_vecHeader[0], m_vecHeader[1], m_vecHeader[2], m_vecHeader[3], m_vecHeader[4]);
-		return false;
+		// Slide window by 1 byte instead of discarding bytes that may contain a valid 0x01 start
+		m_vecHeader.erase(m_vecHeader.begin());
+		while (!m_vecHeader.empty() && m_vecHeader[0] != 0x01)
+			m_vecHeader.erase(m_vecHeader.begin());
 	}
 
-	m_bHaveHeader = true;
-
-	return true;
+	return false;
 }
 
 void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
@@ -107,27 +114,39 @@ void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
 
 	message.push_back(0x40); // Write
 
-	for( BroanField_t value : values )
+	for( const BroanField_t &value : values )
 	{
+		if (value.m_nType == BroanFieldType::String)
+		{
+			ESP_LOGW("broan", "Skipping write for String field %02X%02X", value.m_nOpcodeHigh, value.m_nOpcodeLow);
+			continue;
+		}
 		message.push_back( value.m_nOpcodeHigh );
 		message.push_back( value.m_nOpcodeLow );
-		uint8_t len = value.m_nType == BroanFieldType::Byte ? 0x01 : 0x04;
+		uint8_t len = 0;
+		if (value.m_nType == BroanFieldType::Byte)
+			len = 0x01;
+		else if (value.m_nType == BroanFieldType::Int || value.m_nType == BroanFieldType::Float)
+			len = 0x04;
 		message.push_back( len );
 		for( int i=0; i<len; i++ )
-			message.push_back( value.m_value.m_rgBytes[i] );
+			message.push_back( static_cast<uint8_t>(value.m_value.m_rgBytes[i]) );
 	}
+
+	if (message.size() <= 1)
+		return;
 
 	queueMessage( message );
 }
 
 bool BroanComponent::readMessage()
 {
+	if( !m_bHaveHeader || m_vecHeader.size() < 5 )
+		return false;
+
 	uint8_t target = m_vecHeader[1];
 	uint8_t sender = m_vecHeader[2];
 	int len = m_vecHeader[4];
-
-	if( !m_bHaveHeader )
-		return false;
 
 	if( available() < len + 2 )
 	{
@@ -136,6 +155,7 @@ bool BroanComponent::readMessage()
 	}
 
 	m_bHaveHeader = false;
+	m_vecHeader.clear();
 
 	std::vector<uint8_t> message(len);
 
@@ -224,6 +244,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 			send(reply);
 
 			ESP_LOGD("broan","0x02 Ping");
+			m_nLastHadControl = millis();
 			m_bERVReady = true;
 			break;
 		}
@@ -295,6 +316,9 @@ void BroanComponent::replyIfAllowed()
 		m_bERVReady = false;
 		m_bHaveControl = false;
 		m_bExpectingReply = false;
+		m_bHaveHeader = false;
+		m_vecHeader.clear();
+		m_vecSendQueue.clear();
 		m_nLastHadControl = time;
 	}
 
@@ -322,14 +346,17 @@ void BroanComponent::replyIfAllowed()
 
 }
 
-void BroanComponent::queueMessage(std::vector<uint8_t>& message)
+bool BroanComponent::queueMessage(const std::vector<uint8_t>& message)
 {
-	if( m_vecSendQueue.size() > 20 )
+	if (message.empty())
+		return false;
+	if( m_vecSendQueue.size() >= MAX_SEND_QUEUE )
 	{
-		ESP_LOGW("broan","Dropping queued message: Stack is full. (Tried to queue %02X)",message[0]);
-		return;
+		ESP_LOGW("broan","Dropping queued message: Queue is full. (Tried to queue %02X)", message[0]);
+		return false;
 	}
 	m_vecSendQueue.push_back(message);
+	return true;
 }
 
 
@@ -370,12 +397,25 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 			case BroanFieldType::String:
 				strBuf.assign( reinterpret_cast<const char*>(message.data() + nDataPos), len );
 				pField->m_bHasValue = true;
+				if (pField->m_unPollRate == UPDATE_RATE_ONCE)
+					pField->m_unPollRate = UPDATE_RATE_NEVER;
+			break;
+			case BroanFieldType::Void:
+				if (len != 0)
+				{
+					ESP_LOGW("broan", "Void field %02X%02X unexpected length %zu", nOpcodeHigh, nOpcodeLow, len);
+					continue;
+				}
+				pField->m_bHasValue = true;
+				if (pField->m_unPollRate == UPDATE_RATE_ONCE)
+					pField->m_unPollRate = UPDATE_RATE_NEVER;
 			break;
 			default:
 			{
-				if (len > sizeof(pField->m_value.m_rgBytes))
+				size_t expectedLen = (pField->m_nType == BroanFieldType::Byte) ? 1 : 4;
+				if (len != expectedLen)
 				{
-					ESP_LOGW("broan", "Field %02X%02X unexpected length %zu (> 4), skipping", nOpcodeHigh, nOpcodeLow, len);
+					ESP_LOGW("broan", "Field %02X%02X unexpected length %zu (expected %zu), skipping", nOpcodeHigh, nOpcodeLow, len, expectedLen);
 					continue;
 				}
 				uint32_t oldVal = pField->m_value.m_nValue;
@@ -384,6 +424,8 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				for (size_t b = 0; b < len; ++b)
 					pField->m_value.m_rgBytes[b] = static_cast<char>(message[nDataPos+b]);
 				pField->m_bHasValue = true;
+				if (pField->m_unPollRate == UPDATE_RATE_ONCE)
+					pField->m_unPollRate = UPDATE_RATE_NEVER;
 
 				if( bHadValue && oldVal == pField->m_value.m_nValue )
 					continue;
@@ -434,7 +476,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 					continue;
 
 				// Seconds -> Days
-				filter_life_sensor_->publish_state(pField->m_value.m_nValue / ( 60 * 60 * 24 ) );
+				filter_life_sensor_->publish_state(static_cast<float>(pField->m_value.m_nValue) / 86400.0f );
 			break;
 
 			case BroanField::TemperatureIn:
@@ -559,14 +601,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !warning_code_text_sensor_ )
 						continue;
 
-				if( pField->m_value.m_nValue == -1 )
+				if( pField->m_value.m_nValue == 0xFFFFFFFFu )
 				{
 					warning_code_text_sensor_->publish_state("OK");
 					break;
 				}
 				
-				char buf[12];
-				snprintf( buf, sizeof(buf), "W%u", pField->m_value.m_nValue );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "W%u", static_cast<unsigned>(pField->m_value.m_nValue) );
 
 				warning_code_text_sensor_->publish_state(buf);
 			}
@@ -576,14 +618,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !fault_code_text_sensor_ )
 						continue;
 
-				if( pField->m_value.m_nValue == -1 )
+				if( pField->m_value.m_nValue == 0xFFFFFFFFu )
 				{
 					fault_code_text_sensor_->publish_state("OK");
 					break;
 				}
 				
-				char buf[12];
-				snprintf( buf, sizeof(buf), "E%u", pField->m_value.m_nValue );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "E%u", static_cast<unsigned>(pField->m_value.m_nValue) );
 
 				fault_code_text_sensor_->publish_state(buf);
 			}
@@ -640,11 +682,10 @@ void BroanComponent::publishFanSpeed()
 
 	float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
 	float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
-	if( !(flMin > 0.f && flMax > flMin) )
-		return;
-
 	float flMed = m_vecFields[CFMIn_Medium].m_value.m_flValue;
-	if( std::isnan(flMed) )
+	if( !std::isfinite(flMin) || !std::isfinite(flMax) || !std::isfinite(flMed) )
+		return;
+	if( !(flMin > 0.f && flMax > flMin) )
 		return;
 
 	float flAdjusted = std::clamp( remap( flMed, flMin, flMax, 0.f, 100.f ), 0.f, 100.f );
@@ -709,21 +750,27 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 void BroanComponent::send(const std::vector<uint8_t>& vecMessage)
 {
 #ifndef LISTEN_ONLY
+	if (vecMessage.size() > 255)
+	{
+		ESP_LOGE("broan", "Refusing to send oversized message (%zu bytes)", vecMessage.size());
+		return;
+	}
+
+	std::vector<uint8_t> frame;
+	frame.reserve(vecMessage.size() + 7);
+	frame.push_back(0x01);
+	frame.push_back(m_nServerAddress);
+	frame.push_back(m_nClientAddress);
+	frame.push_back(0x01);
+	frame.push_back(static_cast<uint8_t>(vecMessage.size()));
+	frame.insert(frame.end(), vecMessage.begin(), vecMessage.end());
+	frame.push_back(calculateChecksum(m_nClientAddress, m_nServerAddress, vecMessage));
+	frame.push_back(0x04);
+
  	if(flow_control_pin_)
     	flow_control_pin_->digital_write(true);
 
-	uint8_t header = 0x01;
-	uint8_t alignment = 0x01;
-	uint8_t footer = 0x04;
-	write(header);
-	write(m_nServerAddress);
-	write(m_nClientAddress);
-	write(alignment);
-	write((uint8_t)vecMessage.size());
-	for (auto b : vecMessage) write(b);
-	write(calculateChecksum(m_nClientAddress, m_nServerAddress, vecMessage));
-	write(footer);
-
+	write_array(frame);
 	flush();
 
  	if(flow_control_pin_)
@@ -770,44 +817,49 @@ void BroanComponent::runTasks()
 		//ESP_LOGD("broan", "Reading values" );
 
 		std::vector<unsigned char> vecRequest;
+		std::vector<int> vecPolledIndices;
 
 		int nCount = 0;
 		for( int i=0; i<BroanField::MAX_FIELDS && nCount < MAX_REQUEST_SIZE; i++ )
-		{	
+		{
+			uint32_t pollRate = m_vecFields[i].m_unPollRate;
+			if (pollRate == UPDATE_RATE_NEVER)
+				continue;
 
-			if( m_vecFields[i].m_unPollRate != UPDATE_RATE_ONCE && ( m_vecFields[i].m_unPollRate == UPDATE_RATE_NEVER || time - m_vecFields[i].m_unLastUpdate < m_vecFields[i].m_unPollRate ) )
+			bool due = false;
+			if (pollRate == UPDATE_RATE_ONCE)
+				due = m_vecFields[i].m_bDirty || (time - m_vecFields[i].m_unLastUpdate >= UPDATE_RATE_FAST);
+			else
+				due = m_vecFields[i].m_bDirty || (time - m_vecFields[i].m_unLastUpdate >= pollRate);
+
+			if (!due)
 				continue;
 
 			nCount++;
-			m_vecFields[i].m_unLastUpdate = time;
+			vecPolledIndices.push_back(i);
 
-			if( vecRequest.size() == 0 )
+			if( vecRequest.empty() )
 				vecRequest.push_back(0x20);
 
 			vecRequest.push_back( m_vecFields[i].m_nOpcodeHigh );
 			vecRequest.push_back( m_vecFields[i].m_nOpcodeLow );
-
-			if( m_vecFields[i].m_unPollRate == UPDATE_RATE_ONCE )
-				m_vecFields[i].m_unPollRate = UPDATE_RATE_NEVER;
 		}
 
-		if( vecRequest.size() > 0 )
+		if( !vecRequest.empty() && queueMessage(vecRequest) )
 		{
-			queueMessage(vecRequest);
+			for (int idx : vecPolledIndices)
+			{
+				m_vecFields[idx].m_unLastUpdate = time;
+				m_vecFields[idx].m_bDirty = false;
+			}
 		}
-	}
 
-
-	if( time - m_unLastHeartbeat > HEARTBEAT_RATE )
-	{
-		m_unLastHeartbeat = time;
-		std::vector<unsigned char> vecRequest;
-		vecRequest.push_back(0x40);
-		vecRequest.push_back(0x00);
-		vecRequest.push_back(0x50);
-		vecRequest.push_back(0x00);
-
-		queueMessage(vecRequest);
+		if( time - m_unLastHeartbeat > HEARTBEAT_RATE )
+		{
+			std::vector<unsigned char> vecHeartbeat = { 0x40, 0x00, 0x50, 0x00 };
+			if (queueMessage(vecHeartbeat))
+				m_unLastHeartbeat = time;
+		}
 	}
 
 #ifdef SCAN_UNKNOWN
@@ -854,7 +906,7 @@ void BroanComponent::runTasks()
 #endif
 }
 
-std::string BroanComponent::activeModeToString( int code )
+std::string BroanComponent::activeModeToString( uint32_t code )
 {
 	// @todo: Figure these out
 	
