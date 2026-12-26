@@ -2,25 +2,28 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome.components import switch
 from esphome.const import (
-    CONF_ID,
     ENTITY_CATEGORY_CONFIG,
     ICON_WATER,
 )
 
 from .. import CONF_BROAN_ID, BroanComponent, broan_ns
 
+DEPENDENCIES = ["broan"]
+
 HumidityControlSwitch = broan_ns.class_("HumidityControlSwitch", switch.Switch)
 
 CONF_HUMIDITY_CONTROL = "humidity_control"
 
-CONFIG_SCHEMA = {
-    cv.GenerateID(CONF_BROAN_ID): cv.use_id(BroanComponent),
-    cv.Optional(CONF_HUMIDITY_CONTROL): switch.switch_schema(
-        HumidityControlSwitch,
-        entity_category=ENTITY_CATEGORY_CONFIG,
-        icon=ICON_WATER,
-    ),
-}
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(CONF_BROAN_ID): cv.use_id(BroanComponent),
+        cv.Optional(CONF_HUMIDITY_CONTROL): switch.switch_schema(
+            HumidityControlSwitch,
+            entity_category=ENTITY_CATEGORY_CONFIG,
+            icon=ICON_WATER,
+        ),
+    }
+)
 
 
 async def to_code(config):

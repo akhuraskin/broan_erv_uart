@@ -37,8 +37,10 @@ BroanBaseSchema = cv.Schema(
 
 FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
     "broan",
+    baud_rate=38400,
     require_tx=True,
     require_rx=True,
+    data_bits=8,
     parity="NONE",
     stop_bits=1,
 )
