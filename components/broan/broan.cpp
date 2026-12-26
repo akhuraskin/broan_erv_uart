@@ -3,6 +3,8 @@
 namespace esphome {
 namespace broan {
 
+static const char *const TAG = "broan";
+
 
 void BroanComponent::setup()
 {
@@ -44,13 +46,8 @@ void BroanComponent::loop()
 
 void BroanComponent::dump_config()
 {
-	ESP_LOGCONFIG("broan", "Broan:");
-	if(flow_control_pin_)
-	{
-		char buffer[255];
-		this->flow_control_pin_->dump_summary( buffer, 255 );
-		ESP_LOGCONFIG("broan", "Flow Control Pin: %s", buffer );
-	}
+	ESP_LOGCONFIG(TAG, "Broan:");
+	LOG_PIN("  Flow Control Pin: ", this->flow_control_pin_);
 }
 
 float BroanComponent::get_setup_priority() const
@@ -63,7 +60,7 @@ bool BroanComponent::readHeader()
 {
 	if( m_bHaveHeader )
 	{
-		//ESP_LOGD("broan", "Recycling header (good)");
+		//ESP_LOGD(TAG, "Recycling header (good)");
 		return true;
 	}
 
@@ -74,13 +71,13 @@ bool BroanComponent::readHeader()
 		m_vecHeader[i] = read();
 		if( i == 0 && m_vecHeader[i] != 0x01 )
 		{
-			ESP_LOGW("broan", "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
+			ESP_LOGW(TAG, "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
 			return false;
 		}
 
 		if( i == 3 && m_vecHeader[i] != 0x01 )
 		{
-			ESP_LOGW("broan", "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
+			ESP_LOGW(TAG, "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
 			return false;
 		}
 	}
@@ -88,7 +85,7 @@ bool BroanComponent::readHeader()
 	uint8_t head = m_vecHeader[0];
 	if ( m_vecHeader[1] > 32 || m_vecHeader[2] > 32 )
 	{
-		ESP_LOGW("broan", "Alignment: Unexpected %02X %02X %02X %02X %02X",
+		ESP_LOGW(TAG, "Alignment: Unexpected %02X %02X %02X %02X %02X",
 			m_vecHeader[0], m_vecHeader[1], m_vecHeader[2], m_vecHeader[3], m_vecHeader[4]);
 		return false;
 	}
@@ -128,7 +125,7 @@ bool BroanComponent::readMessage()
 
 	if( available() < len + 2 )
 	{
-		//ESP_LOGD("broan", "Waiting for rest of packet to show up in buffer (Want %i have %i)", len + 2, available() );
+		//ESP_LOGD(TAG, "Waiting for rest of packet to show up in buffer (Want %i have %i)", len + 2, available() );
 		return false;
 	}
 
@@ -140,7 +137,7 @@ bool BroanComponent::readMessage()
 	{
 		if (!available())
 		{
-			ESP_LOGE("broan", "Exhausted ring buffer somehow");
+			ESP_LOGE(TAG, "Exhausted ring buffer somehow");
 			return false;
 		}
 
@@ -151,14 +148,14 @@ bool BroanComponent::readMessage()
 	uint8_t expected_checksum = calculateChecksum(sender, target, message);
 	if (checksum != expected_checksum)
 	{
-		ESP_LOGE("broan", "Checksum mismatch: got %02X, expected %02X", checksum, expected_checksum);
+		ESP_LOGE(TAG, "Checksum mismatch: got %02X, expected %02X", checksum, expected_checksum);
 		return false;
 	}
 
 	uint8_t footer = read();
 	if (footer != 0x04)
 	{
-		ESP_LOGE("broan", "Missing 0x04 footer, incomplete read??");
+		ESP_LOGE(TAG, "Missing 0x04 footer, incomplete read??");
 		return false;
 	}
 
@@ -210,7 +207,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 
 			send(reply);
 
-			ESP_LOGD("broan","0x02 Ping");
+			ESP_LOGD(TAG,"0x02 Ping");
 			m_bERVReady = true;
 			break;
 		}
@@ -226,7 +223,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 
 			// Ack that we have control. We'll send any queued messages then release with 0x04
 			send({ 0x05 });
-			//ESP_LOGD("broan","Got flow control");
+			//ESP_LOGD(TAG,"Got flow control");
 			break;
 		}
 		case 0x05:
@@ -241,7 +238,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 				BroanField_t *pField = lookupField(message[i], message[i+1]);
 				if( !pField )
 				{
-					ESP_LOGW("broan", "Got write response for unknown field %02X %02X", message[i], message[i+1]);
+					ESP_LOGW(TAG, "Got write response for unknown field %02X %02X", message[i], message[i+1]);
 					continue;
 				}
 				pField->markDirty();
@@ -266,8 +263,8 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 		default:
 		{
 			// Log unhandled m_nType
-			ESP_LOGW("broan", "Unhandled m_nType %02X", m_nType);
-			esp_log_vector_hex("broan", message );
+			ESP_LOGW(TAG, "Unhandled m_nType %02X", m_nType);
+			esp_log_vector_hex(TAG, message );
 			break;
 		}
 	}
@@ -278,7 +275,7 @@ void BroanComponent::replyIfAllowed()
 	uint32_t time = millis();
 	if( m_nLastHadControl + CONTROL_TIMEOUT < time )
 	{
-		ESP_LOGW("broan","ERV has not yielded control in over %ims, communication has likely failed. Please restart the device.", CONTROL_TIMEOUT);
+		ESP_LOGW(TAG,"ERV has not yielded control in over %ims, communication has likely failed. Please restart the device.", CONTROL_TIMEOUT);
 		m_bERVReady = false;
 		m_nLastHadControl = time;
 	}
@@ -311,7 +308,7 @@ void BroanComponent::queueMessage(std::vector<uint8_t>& message)
 {
 	if( m_vecSendQueue.size() > 20 )
 	{
-		ESP_LOGW("broan","Dropping queued message: Stack is full. (Tried to queue %02X)",message[0]);
+		ESP_LOGW(TAG,"Dropping queued message: Stack is full. (Tried to queue %02X)",message[0]);
 		return;
 	}
 	m_vecSendQueue.push_back(message);
@@ -581,31 +578,32 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 		switch( pField->m_nType )
 		{
 			case BroanFieldType::Byte:
-				ESP_LOGD("broan","%02X%02X is now Byte %02X", nOpcodeHigh, nOpcodeLow, pField->m_value.m_chValue );
+				ESP_LOGD(TAG,"%02X%02X is now Byte %02X", nOpcodeHigh, nOpcodeLow, pField->m_value.m_chValue );
 				break;
 			case BroanFieldType::Int:
-				ESP_LOGD("broan","%02X%02X is now Int %i", nOpcodeHigh, nOpcodeLow, pField->m_value.m_nValue );
+				ESP_LOGD(TAG,"%02X%02X is now Int %u", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(pField->m_value.m_nValue) );
 				break;
 			case BroanFieldType::Float:
-				ESP_LOGD("broan","%02X%02X is now Float %f", nOpcodeHigh, nOpcodeLow, pField->m_value.m_flValue );
+				ESP_LOGD(TAG,"%02X%02X is now Float %f", nOpcodeHigh, nOpcodeLow, pField->m_value.m_flValue );
 				break;
 			case BroanFieldType::Void:
-				ESP_LOGD("broan","%02X%02X is not set", nOpcodeHigh, nOpcodeLow );
+				ESP_LOGD(TAG,"%02X%02X is not set", nOpcodeHigh, nOpcodeLow );
 				break;
 			case BroanFieldType::String:
-				ESP_LOGD("broan","%02X%02X is now %s", nOpcodeHigh, nOpcodeLow, strBuf.c_str() );
+				ESP_LOGD(TAG,"%02X%02X is now %s", nOpcodeHigh, nOpcodeLow, strBuf.c_str() );
 				break;
 		}
     }
 }
 
-void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message )
+void BroanComponent::handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message )
 {
 #ifdef SCAN_UNKNOWN
 	uint16_t kv = ( nOpcodeHigh << 8 ) | nOpcodeLow;
 	if( m_vecFieldData.contains( kv ) )
 	{
 		BroanField_t copy = m_vecFieldData[ kv ];
+		m_vecFieldData[kv].m_value.m_nValue = 0;
 
 		for (size_t b = 0; b < len && b < 4; ++b)
 			m_vecFieldData[kv].m_value.m_rgBytes[b] = static_cast<char>(message[i+b]);
@@ -615,19 +613,19 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 
 
 			if( len == 4)
-				ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i -->  %f / %i", nOpcodeHigh, nOpcodeLow,
-					copy.m_value.m_flValue, copy.m_value.m_nValue,
-					m_vecFieldData[kv].m_value.m_flValue, m_vecFieldData[kv].m_value.m_nValue ) ;
+				ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %f / %u -->  %f / %u", nOpcodeHigh, nOpcodeLow,
+					copy.m_value.m_flValue, static_cast<unsigned>(copy.m_value.m_nValue),
+					m_vecFieldData[kv].m_value.m_flValue, static_cast<unsigned>(m_vecFieldData[kv].m_value.m_nValue) ) ;
 			else if (len == 1)
-				ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i -->  %f / %i", nOpcodeHigh, nOpcodeLow,
-					copy.m_value.m_flValue, copy.m_value.m_nValue,
-					m_vecFieldData[kv].m_value.m_flValue, m_vecFieldData[kv].m_value.m_nValue ) ;
+				ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %u --> %u", nOpcodeHigh, nOpcodeLow,
+					static_cast<unsigned>(copy.m_value.m_chValue),
+					static_cast<unsigned>(m_vecFieldData[kv].m_value.m_chValue) ) ;
 		}
 	}
 	else
 #endif
 	{
-		BroanField_t newField;
+		BroanField_t newField{};
 		newField.m_nOpcodeHigh = nOpcodeHigh;
 		newField.m_nOpcodeLow = nOpcodeLow;
 		newField.m_nType = len == 4 ? BroanFieldType::Float : BroanFieldType::Byte;
@@ -637,11 +635,21 @@ void BroanComponent::handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLo
 
 
 		if( len == 4)
-			ESP_LOGD("broan","%02X%02X field is unmapped. Value: %f / %i", nOpcodeHigh, nOpcodeLow, newField.m_value.m_flValue, newField.m_value.m_nValue );
+			ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %f / %u", nOpcodeHigh, nOpcodeLow, newField.m_value.m_flValue, static_cast<unsigned>(newField.m_value.m_nValue) );
 		else if( len == 1 )
-			ESP_LOGD("broan","%02X%02X field is unmapped. Value: %i", nOpcodeHigh, nOpcodeLow, newField.m_value.m_chValue);
+			ESP_LOGD(TAG,"%02X%02X field is unmapped. Value: %u", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(newField.m_value.m_chValue));
+		else if( len == 0 )
+			ESP_LOGD(TAG,"%02X%02X field is unmapped (void/empty)", nOpcodeHigh, nOpcodeLow);
 		else
-			ESP_LOGD("broan","%02X%02X has unhandled field length %i: %s", nOpcodeHigh, nOpcodeLow, len, format_hex_pretty(&message[i], len).c_str() );
+		{
+			char hex[64];
+			size_t pos = 0;
+			size_t shown = std::min<size_t>(len, 16);
+			for (size_t b = 0; b < shown && pos + 3 < sizeof(hex); ++b)
+				pos += snprintf(hex + pos, sizeof(hex) - pos, b ? " %02X" : "%02X", message[i + b]);
+			hex[pos] = '\0';
+			ESP_LOGD(TAG,"%02X%02X has unhandled field length %u: %s%s", nOpcodeHigh, nOpcodeLow, static_cast<unsigned>(len), hex, len > shown ? " ..." : "");
+		}
 #ifdef SCAN_UNKNOWN
 		m_vecFieldData[kv] = newField;
 #endif
@@ -711,7 +719,7 @@ void BroanComponent::runTasks()
 
 	if( m_bERVReady )
 	{
-		//ESP_LOGD("broan", "Reading values" );
+		//ESP_LOGD(TAG, "Reading values" );
 
 		std::vector<unsigned char> vecRequest;
 
@@ -787,7 +795,7 @@ void BroanComponent::runTasks()
 					case 0xE0: m_nGroupCursor = 0x20; break;
 					//case 0xF0: m_nGroupCursor = 0x20; break;
 				}
-				//ESP_LOGD("broan","Brute force: Group is now %02X ", m_nGroupCursor );
+				//ESP_LOGD(TAG,"Brute force: Group is now %02X ", m_nGroupCursor );
 			}
 			m_nFieldCursor++;
 		}

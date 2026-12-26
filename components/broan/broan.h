@@ -1,9 +1,21 @@
 #pragma once
 
-#include "esphome.h"
+#include "esphome/core/defines.h"
+#include "esphome/core/component.h"
+#include "esphome/core/gpio.h"
+#include "esphome/core/hal.h"
+#include "esphome/core/helpers.h"
+#include "esphome/core/log.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <deque>
 #include <map>
-#include "esphome/core/component.h"
+#include <string>
+#include <type_traits>
+#include <vector>
 
 #ifdef USE_SELECT
 #include "esphome/components/select/select.h"
@@ -368,7 +380,7 @@ private:
 
 	BroanField_t* lookupField( uint8_t opcodeHigh, uint8_t opcodeLow );
 	uint32_t lookupFieldIndex( uint8_t opcodeHigh, uint8_t opcodeLow );
-	void handleUnknownField(uint32_t nOpcodeHigh, uint32_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
+	void handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
 
 	void queueMessage(std::vector<uint8_t>& message);
 	std::string activeModeToString( int code );
