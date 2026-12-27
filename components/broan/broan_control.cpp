@@ -84,12 +84,21 @@ void BroanComponent::setFanSpeed( float input )
 		return;
 	}
 	float clamped = std::clamp( input, 0.f, 100.f );
-	float value = remap( clamped, 0.f, 100.f, flMin, flMax );
+	float valueIn = remap( clamped, 0.f, 100.f, flMin, flMax );
+	float valueOut = valueIn;
+
+	if (m_vecFields[CFMOut_Min].m_bHasValue && m_vecFields[CFMOut_Max].m_bHasValue)
+	{
+		float flOutMin = m_vecFields[CFMOut_Min].m_value.m_flValue;
+		float flOutMax = m_vecFields[CFMOut_Max].m_value.m_flValue;
+		if (std::isfinite(flOutMin) && std::isfinite(flOutMax) && flOutMin > 0.f && flOutMax > flOutMin)
+			valueOut = remap( clamped, 0.f, 100.f, flOutMin, flOutMax );
+	}
 
 	std::vector<BroanField_t> vecFields;
 
-	vecFields.push_back( m_vecFields[CFMIn_Medium].copyForUpdate( value ) );
-	vecFields.push_back( m_vecFields[CFMOut_Medium].copyForUpdate( value ) );
+	vecFields.push_back( m_vecFields[CFMIn_Medium].copyForUpdate( valueIn ) );
+	vecFields.push_back( m_vecFields[CFMOut_Medium].copyForUpdate( valueOut ) );
 
 	m_vecFields[CFMIn_Medium].markDirty();
 	m_vecFields[CFMOut_Medium].markDirty();
