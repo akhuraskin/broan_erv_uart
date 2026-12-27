@@ -25,6 +25,8 @@ void BroanComponent::setFanMode( std::string mode )
 		value = BroanFanMode::Smart;
 	else if( mode == "auto" )
 		value = BroanFanMode::Auto;
+	else if( mode == "away" )
+		value = BroanFanMode::Away;
 	else if( mode == "off" )
 		value = BroanFanMode::Off;
 	else if( mode == "ovr" )

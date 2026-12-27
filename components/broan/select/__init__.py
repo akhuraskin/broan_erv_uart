@@ -38,8 +38,9 @@ async def to_code(config):
                 "humidity",
                 "recirculate",
                 "smart",
-				"ovr",
-                "auto"
+                "ovr",
+                "auto",
+                "away",
             ],
         )
         await cg.register_parented(s, config[CONF_BROAN_ID])
