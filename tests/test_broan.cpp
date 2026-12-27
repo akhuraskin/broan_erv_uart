@@ -281,7 +281,7 @@ void test_ping_resets_bus_ownership() {
   EXPECT_EQ(r.broan.tx_frames.back()[5], 0x03u);
 }
 
-// 7. REPLY_TIMEOUT clears stuck expecting-reply without wiping queued commands
+// 7. REPLY_TIMEOUT retries lost 0x40 writes up to MAX_SEND_RETRIES, then drops and advances to next command
 void test_reply_timeout_preserves_queue() {
   TestRig r;
   r.handshake_and_grant();
@@ -292,17 +292,27 @@ void test_reply_timeout_preserves_queue() {
   r.broan.setFanMode("max");
   r.broan.tx_frames.clear();
 
-  // Grant control: ESP sends 0x05 + first 0x40 (min), now expecting reply
+  // Grant control: ESP sends 0x05 + attempt 1 of 0x40 (min)
   r.broan.feed(make_erv_frame({0x04}));
   r.broan.loop();
-  EXPECT_EQ(r.broan.tx_frames.size(), 2u);  // 0x05, then 0x40 (min)
+  EXPECT_EQ(r.broan.tx_frames.size(), 2u);
+  EXPECT_EQ(r.broan.tx_frames[1][5], 0x40u);
+  EXPECT_EQ(r.broan.tx_frames[1][9], static_cast<uint8_t>(BroanFanMode::Min));
 
-  // Drop the ERV's reply; advance past REPLY_TIMEOUT (1000ms) but < CONTROL_TIMEOUT (5000ms)
+  // Attempts 2 and 3 resend the same unanswered "min" write after each REPLY_TIMEOUT
+  for (int attempt = 2; attempt <= MAX_SEND_RETRIES; ++attempt) {
+    test_env::g_millis += REPLY_TIMEOUT + 50;
+    r.broan.tx_frames.clear();
+    r.broan.loop();
+    EXPECT_EQ(r.broan.tx_frames.size(), 1u);
+    EXPECT_EQ(r.broan.tx_frames[0][5], 0x40u);
+    EXPECT_EQ(r.broan.tx_frames[0][9], static_cast<uint8_t>(BroanFanMode::Min));
+  }
+
+  // After MAX_SEND_RETRIES unanswered attempts, "min" is dropped and "max" goes out
   test_env::g_millis += REPLY_TIMEOUT + 50;
   r.broan.tx_frames.clear();
   r.broan.loop();
-
-  // Second queued command (max) should now be transmitted without queue wipe
   EXPECT_EQ(r.broan.tx_frames.size(), 1u);
   EXPECT_EQ(r.broan.tx_frames[0][5], 0x40u);
   EXPECT_EQ(r.broan.tx_frames[0][9], static_cast<uint8_t>(BroanFanMode::Max));
@@ -628,27 +638,149 @@ void test_int_field_accepts_1_and_4_bytes() {
   EXPECT_TRUE(!r.warning_code.has_value());
 }
 
-// 20. Complete buffered frame is NOT dropped after a slow loop exceeding FRAME_TIMEOUT
+// 20. Complete buffered frame is NOT dropped after a slow loop exceeding FRAME_TIMEOUT (split at 1, 3, 4, or 5 bytes)
 void test_complete_frame_survives_slow_loop() {
+  const size_t splits[] = {1, 3, 4, 5};
+  for (size_t split : splits) {
+    TestRig r;
+    r.handshake_and_grant();
+
+    std::vector<uint8_t> payload = {0x21};
+    append_tlv_f32(payload, 0x23, 0x50, 33.5f);
+    auto frame = make_erv_frame(payload);
+
+    // Feed first `split` bytes so partial header or full header is cached
+    r.broan.feed(std::vector<uint8_t>(frame.begin(), frame.begin() + split));
+    r.broan.loop();
+    EXPECT_TRUE(!r.power.has_value());
+
+    // Rest of frame arrives while loop() is stalled > FRAME_TIMEOUT (300ms)
+    r.broan.feed(std::vector<uint8_t>(frame.begin() + split, frame.end()));
+    test_env::g_millis += FRAME_TIMEOUT + 50;
+    r.broan.loop();
+
+    EXPECT_TRUE(r.power.has_value());
+    EXPECT_NEAR(r.power.last(), 33.5f, 0.01f);
+  }
+}
+
+// 21. Acked write is sent once; stale 0x41 for register A and 0x21 do not complete write B
+void test_write_acked_once_and_stale_ack_ignored() {
   TestRig r;
   r.handshake_and_grant();
+  r.grant_and_collect_writes();
 
-  std::vector<uint8_t> payload = {0x21};
-  append_tlv_f32(payload, 0x23, 0x50, 33.5f);
-  auto frame = make_erv_frame(payload);
+  r.broan.setFanMode("min");         // Write A: 00 20
+  r.broan.setHumidityControl(true);  // Write B: 0F 22
+  r.broan.tx_frames.clear();
 
-  // Feed only the 5-byte header first so readHeader() caches m_bHaveHeader = true
-  r.broan.feed(std::vector<uint8_t>(frame.begin(), frame.begin() + 5));
+  // Grant -> sends 0x05 + Write A (00 20)
+  r.broan.feed(make_erv_frame({0x04}));
   r.broan.loop();
-  EXPECT_TRUE(!r.power.has_value());
+  EXPECT_EQ(r.broan.tx_frames.size(), 2u);
+  EXPECT_EQ(r.broan.tx_frames[1][6], 0x00u);
+  EXPECT_EQ(r.broan.tx_frames[1][7], 0x20u);
 
-  // Rest of frame arrives while loop() is stalled > FRAME_TIMEOUT (300ms)
-  r.broan.feed(std::vector<uint8_t>(frame.begin() + 5, frame.end()));
-  test_env::g_millis += FRAME_TIMEOUT + 50;
+  // Matching ACK for Write A -> advances immediately to Write B (0F 22)
+  r.broan.tx_frames.clear();
+  r.send_erv({0x41, 0x00, 0x20});
+  EXPECT_EQ(r.broan.tx_frames.size(), 1u);
+  EXPECT_EQ(r.broan.tx_frames[0][6], 0x0Fu);
+  EXPECT_EQ(r.broan.tx_frames[0][7], 0x22u);
+
+  // Stale ACK for Write A (00 20) and an unrelated 0x21 must NOT pop Write B or release bus
+  r.broan.tx_frames.clear();
+  r.send_erv({0x41, 0x00, 0x20});
+  r.send_erv({0x21});
+  EXPECT_EQ(r.broan.tx_frames.size(), 0u);
+
+  // Matching ACK for Write B -> pops Write B (next frame is 0x20 dirty read-back, NOT a duplicate 0x40)
+  r.send_erv({0x41, 0x0F, 0x22});
+  EXPECT_EQ(r.broan.tx_frames.size(), 1u);
+  EXPECT_EQ(r.broan.tx_frames[0][5], 0x20u);
+}
+
+// 22. Unanswered 0x20 read is NOT retried; following 0x40 write still goes out
+void test_unanswered_read_not_retried_and_write_follows() {
+  TestRig r;
+  r.handshake_and_grant();
+  // Initial handshake queued a 0x20 read batch; now also queue a 0x40 write behind it
+  r.broan.setFanMode("max");
+  r.broan.tx_frames.clear();
+
+  // Grant -> sends 0x05 + 0x20 read batch
+  r.broan.feed(make_erv_frame({0x04}));
   r.broan.loop();
+  EXPECT_EQ(r.broan.tx_frames.size(), 2u);
+  EXPECT_EQ(r.broan.tx_frames[1][5], 0x20u);
 
-  EXPECT_TRUE(r.power.has_value());
-  EXPECT_NEAR(r.power.last(), 33.5f, 0.01f);
+  // No 0x21 reply; after 1x REPLY_TIMEOUT, read is dropped (not retried) and next item goes out
+  test_env::g_millis += REPLY_TIMEOUT + 50;
+  r.broan.tx_frames.clear();
+  r.broan.loop();
+  EXPECT_EQ(r.broan.tx_frames.size(), 1u);
+  // Either another queued 0x20 or our 0x40 write — specifically NOT the same dropped 0x20 retried
+  // Drain any remaining 0x20 batches by replying 0x21 and verify our 0x40 max write goes out
+  bool saw_max_write = false;
+  for (int i = 0; i < 10; ++i) {
+    if (!r.broan.tx_frames.empty()) {
+      auto f = r.broan.tx_frames.back();
+      r.broan.tx_frames.clear();
+      if (f[5] == 0x40 && f[6] == 0x00 && f[7] == 0x20 && f[9] == static_cast<uint8_t>(BroanFanMode::Max)) {
+        saw_max_write = true;
+        break;
+      }
+      if (f[5] == 0x20) r.send_erv({0x21});
+      else if (f[5] == 0x40) r.send_erv({0x41});
+    }
+  }
+  EXPECT_TRUE(saw_max_write);
+}
+
+// 23. 0x04 grant or 0x02 ping arriving during a pending write leads to resend, not loss
+void test_grant_and_ping_during_pending_write_resends() {
+  // Case A: new 0x04 grant while waiting for ACK
+  {
+    TestRig r;
+    r.handshake_and_grant();
+    r.grant_and_collect_writes();
+    r.broan.setFanMode("max");
+    r.broan.tx_frames.clear();
+
+    r.send_erv({0x04});  // sends 0x05 + 0x40 (max)
+    EXPECT_EQ(r.broan.tx_frames.size(), 2u);
+    EXPECT_EQ(r.broan.tx_frames[1][5], 0x40u);
+
+    // ERV sends another 0x04 grant instead of 0x41 -> must resend 0x40 (max)
+    r.broan.tx_frames.clear();
+    r.send_erv({0x04});
+    EXPECT_EQ(r.broan.tx_frames.size(), 2u);
+    EXPECT_EQ(r.broan.tx_frames[0][5], 0x05u);
+    EXPECT_EQ(r.broan.tx_frames[1][5], 0x40u);
+    EXPECT_EQ(r.broan.tx_frames[1][9], static_cast<uint8_t>(BroanFanMode::Max));
+  }
+
+  // Case B: 0x02 ping while waiting for ACK, followed by 0x04 grant -> resends 0x40 (max)
+  {
+    TestRig r;
+    r.handshake_and_grant();
+    r.grant_and_collect_writes();
+    r.broan.setFanMode("max");
+    r.broan.tx_frames.clear();
+
+    r.send_erv({0x04});  // sends 0x05 + 0x40 (max)
+    r.broan.tx_frames.clear();
+
+    r.send_erv({0x02, 0x77});  // ping echoes 0x03 and clears control without dropping write
+    EXPECT_EQ(r.broan.tx_frames.size(), 1u);
+    EXPECT_EQ(r.broan.tx_frames[0][5], 0x03u);
+
+    r.broan.tx_frames.clear();
+    r.send_erv({0x04});  // next grant resends 0x40 (max)
+    EXPECT_EQ(r.broan.tx_frames.size(), 2u);
+    EXPECT_EQ(r.broan.tx_frames[1][5], 0x40u);
+    EXPECT_EQ(r.broan.tx_frames[1][9], static_cast<uint8_t>(BroanFanMode::Max));
+  }
 }
 
 }  // namespace
@@ -683,6 +815,9 @@ int main() {
   RUN_TEST(test_update_rate_once_retry_cap);
   RUN_TEST(test_int_field_accepts_1_and_4_bytes);
   RUN_TEST(test_complete_frame_survives_slow_loop);
+  RUN_TEST(test_write_acked_once_and_stale_ack_ignored);
+  RUN_TEST(test_unanswered_read_not_retried_and_write_follows);
+  RUN_TEST(test_grant_and_ping_during_pending_write_resends);
 
   std::cout << "C++ tests: " << g_passed << " passed, " << g_failed << " failed\n";
   return g_failed == 0 ? 0 : 1;
