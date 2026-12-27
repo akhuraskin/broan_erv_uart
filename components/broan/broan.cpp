@@ -60,7 +60,7 @@ bool BroanComponent::readHeader()
 	{
 		if (millis() - m_unHeaderTime > FRAME_TIMEOUT)
 		{
-			ESP_LOGW(TAG, "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], available());
+			ESP_LOGW(TAG, "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], static_cast<int>(available()));
 			if (m_vecHeader.size() >= 2 && m_vecHeader[1] == m_nClientAddress && m_bExpectingReply)
 				m_bExpectingReply = false;
 			m_bHaveHeader = false;
@@ -186,7 +186,7 @@ bool BroanComponent::readMessage()
 	uint8_t sender = m_vecHeader[2];
 	int len = m_vecHeader[4];
 
-	if( available() < len + 2 )
+	if( static_cast<int>(available()) < len + 2 )
 	{
 		//ESP_LOGD(TAG, "Waiting for rest of packet to show up in buffer (Want %i have %i)", len + 2, available() );
 		return false;
@@ -292,6 +292,8 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 
 			ESP_LOGD(TAG,"0x02 Ping");
 			m_nLastHadControl = millis();
+			m_bHaveControl = false;
+			m_bExpectingReply = false;
 			m_bERVReady = true;
 			break;
 		}
