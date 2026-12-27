@@ -62,8 +62,8 @@ bool BroanComponent::readHeader()
 			millis() - m_unHeaderTime > FRAME_TIMEOUT)
 		{
 			ESP_LOGW(TAG, "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], static_cast<int>(available()));
-			if (m_vecHeader.size() >= 2 && m_vecHeader[1] == m_nClientAddress && m_bExpectingReply)
-				m_bExpectingReply = false;
+			if (m_vecHeader.size() >= 2 && m_vecHeader[1] == m_nClientAddress)
+				failPendingSend();
 			m_bHaveHeader = false;
 			m_vecHeader.clear();
 		}
@@ -72,7 +72,9 @@ bool BroanComponent::readHeader()
 			return true;
 		}
 	}
-	else if (!m_vecHeader.empty() && millis() - m_unHeaderTime > FRAME_TIMEOUT)
+	else if (!m_vecHeader.empty() &&
+		m_vecHeader.size() + static_cast<size_t>(available()) < 5 &&
+		millis() - m_unHeaderTime > FRAME_TIMEOUT)
 	{
 		ESP_LOGW(TAG, "Partial header timeout (%zu bytes), resyncing", m_vecHeader.size());
 		m_vecHeader.clear();
@@ -201,8 +203,8 @@ bool BroanComponent::readMessage()
 	if (!read_array(message.data(), len))
 	{
 		ESP_LOGE(TAG, "Failed to read %d payload bytes from UART", len);
-		if (target == m_nClientAddress && m_bExpectingReply)
-			m_bExpectingReply = false;
+		if (target == m_nClientAddress)
+			failPendingSend();
 		return false;
 	}
 
@@ -210,8 +212,8 @@ bool BroanComponent::readMessage()
 	if (!read_byte(&checksum))
 	{
 		ESP_LOGE(TAG, "Failed to read checksum byte from UART");
-		if (target == m_nClientAddress && m_bExpectingReply)
-			m_bExpectingReply = false;
+		if (target == m_nClientAddress)
+			failPendingSend();
 		return false;
 	}
 	uint8_t expected_checksum = calculateChecksum(sender, target, message);
@@ -221,8 +223,8 @@ bool BroanComponent::readMessage()
 		uint8_t next = 0;
 		if (peek_byte(&next) && next == 0x04)
 			read_byte(&next);
-		if (target == m_nClientAddress && m_bExpectingReply)
-			m_bExpectingReply = false;
+		if (target == m_nClientAddress)
+			failPendingSend();
 		return false;
 	}
 
@@ -230,8 +232,8 @@ bool BroanComponent::readMessage()
 	if (!read_byte(&footer) || footer != 0x04)
 	{
 		ESP_LOGE(TAG, "Missing 0x04 footer, incomplete read??");
-		if (target == m_nClientAddress && m_bExpectingReply)
-			m_bExpectingReply = false;
+		if (target == m_nClientAddress)
+			failPendingSend();
 		return false;
 	}
 
@@ -266,8 +268,8 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 	if (message.empty())
 	{
 		ESP_LOGW(TAG, "Ignoring empty message");
-		if (target == m_nClientAddress && m_bExpectingReply)
-			m_bExpectingReply = false;
+		if (target == m_nClientAddress)
+			failPendingSend();
 		return;
 	}
 
@@ -293,8 +295,8 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 
 			ESP_LOGD(TAG,"0x02 Ping");
 			m_nLastHadControl = millis();
+			failPendingSend();
 			m_bHaveControl = false;
-			m_bExpectingReply = false;
 			m_bERVReady = true;
 			break;
 		}
@@ -302,8 +304,8 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 		{
 			// Flow control
 			m_nLastHadControl = millis();
+			failPendingSend();
 			m_bHaveControl = true;
-			m_bExpectingReply = false;
 			// ERV won't re-ping us if we drop, so just assume if we're getting flow
 			// control messages it's ready for us to start feeding it data.
 			m_bERVReady = true;
@@ -330,8 +332,12 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 				}
 				pField->markDirty();
 			}
-			m_bExpectingReply = false;
-
+			if (m_bExpectingReply && !m_vecSendQueue.empty() && ackMatchesWrite(message, m_vecSendQueue.front()))
+			{
+				m_vecSendQueue.pop_front();
+				m_unSendRetries = 0;
+				m_bExpectingReply = false;
+			}
 
 			break;
 		}
@@ -339,7 +345,12 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 		{
 			// Request register response
 			parseBroanFields(message);
-			m_bExpectingReply = false;
+			if (m_bExpectingReply && !m_vecSendQueue.empty() && m_vecSendQueue.front()[0] == 0x20)
+			{
+				m_vecSendQueue.pop_front();
+				m_unSendRetries = 0;
+				m_bExpectingReply = false;
+			}
 
 			break;
 		}
@@ -359,6 +370,63 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 	}
 }
 
+bool BroanComponent::ackMatchesWrite(const std::vector<uint8_t>& ack, const std::vector<uint8_t>& write)
+{
+	if (write.empty() || write[0] != 0x40)
+		return false;
+
+	for (size_t i = 1; i + 1 < ack.size(); i += 2)
+	{
+		uint8_t hi = ack[i];
+		uint8_t lo = ack[i + 1];
+		bool found = false;
+		for (size_t j = 1; j + 3 <= write.size(); )
+		{
+			uint8_t wHi = write[j];
+			uint8_t wLo = write[j + 1];
+			uint8_t wLen = write[j + 2];
+			if (wHi == hi && wLo == lo)
+			{
+				found = true;
+				break;
+			}
+			j += 3 + wLen;
+		}
+		if (!found)
+			return false;
+	}
+	return true;
+}
+
+void BroanComponent::failPendingSend()
+{
+	if (!m_bExpectingReply)
+		return;
+
+	m_bExpectingReply = false;
+	if (m_vecSendQueue.empty())
+	{
+		m_unSendRetries = 0;
+		return;
+	}
+
+	// Only retry 0x40 writes; drop un-acked 0x20 reads immediately so unsupported read batches don't risk CONTROL_TIMEOUT
+	if (m_vecSendQueue.front()[0] != 0x40)
+	{
+		m_vecSendQueue.pop_front();
+		m_unSendRetries = 0;
+		return;
+	}
+
+	m_unSendRetries++;
+	if (m_unSendRetries >= MAX_SEND_RETRIES)
+	{
+		ESP_LOGW(TAG, "Write command failed after %u attempts, dropping", static_cast<unsigned>(m_unSendRetries));
+		m_vecSendQueue.pop_front();
+		m_unSendRetries = 0;
+	}
+}
+
 void BroanComponent::replyIfAllowed()
 {
 #ifdef LISTEN_ONLY
@@ -374,6 +442,7 @@ void BroanComponent::replyIfAllowed()
 		m_bHaveHeader = false;
 		m_vecHeader.clear();
 		m_vecSendQueue.clear();
+		m_unSendRetries = 0;
 		for( int i=0; i<BroanField::MAX_FIELDS; i++ )
 			m_vecFields[i].markDirty();
 		m_nLastHadControl = time;
@@ -381,8 +450,8 @@ void BroanComponent::replyIfAllowed()
 
 	if (m_bExpectingReply && (time - m_unReplyStartTime > REPLY_TIMEOUT))
 	{
-		ESP_LOGW(TAG, "Reply timeout after %ims, clearing expecting-reply state", REPLY_TIMEOUT);
-		m_bExpectingReply = false;
+		ESP_LOGW(TAG, "Reply timeout after %ims, handling pending send", REPLY_TIMEOUT);
+		failPendingSend();
 	}
 
 	if( !m_bHaveControl || m_bExpectingReply )
@@ -391,12 +460,16 @@ void BroanComponent::replyIfAllowed()
 	if( m_vecSendQueue.size() > 0 )
 	{
 		bool sent = send( m_vecSendQueue.front() );
-		m_vecSendQueue.pop_front();
 		if (sent)
 		{
 			m_bExpectingReply = true;
 			m_unReplyStartTime = time;
 			m_bHaveSentMessage = true;
+		}
+		else
+		{
+			m_vecSendQueue.pop_front();
+			m_unSendRetries = 0;
 		}
 		return;
 	}

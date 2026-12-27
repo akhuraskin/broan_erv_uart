@@ -60,6 +60,7 @@ namespace broan {
 
 #define MAX_REQUEST_SIZE 10
 #define MAX_SEND_QUEUE 20
+#define MAX_SEND_RETRIES 3
 #define MAX_ONCE_RETRIES 5
 #define INVALID_FIELD 0xFFFFFF
 
@@ -381,6 +382,7 @@ private:
 	bool m_bHaveControl = false;
 	bool m_bExpectingReply = false;
 	bool m_bHaveSentMessage = false;
+	uint8_t m_unSendRetries = 0;
 
 	std::deque<std::vector<uint8_t>> m_vecSendQueue;
 
@@ -393,6 +395,8 @@ private:
 	bool send(const std::vector<uint8_t>& msg);
 	uint8_t calculateChecksum(uint8_t sender, uint8_t receiver, const std::vector<uint8_t>& message);
 	void replyIfAllowed();
+	void failPendingSend();
+	static bool ackMatchesWrite(const std::vector<uint8_t>& ack, const std::vector<uint8_t>& write);
 	void runTasks();
 	void parseBroanFields(const std::vector<uint8_t>& message);
 	void publishFanSpeed();
