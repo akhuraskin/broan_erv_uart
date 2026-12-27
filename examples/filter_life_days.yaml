@@ -1,8 +1,6 @@
-# replace the old filter_life section with the following to report 
-# filter life to HomeAssistant in days rather than seconds
+# Note: filter_life is already reported in days ("d") by default in the broan component.
+# Do NOT divide by 86400.0 here or the value will be divided twice.
 
     filter_life:
       name: Remaining Filter Life
       unit_of_measurement: "d"
-      filters:
-        - lambda: return x / 86400.0;
