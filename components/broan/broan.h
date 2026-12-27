@@ -58,6 +58,7 @@ namespace broan {
 #define UPDATE_RATE_NEVER 0xFFFFFFFF
 
 #define MAX_REQUEST_SIZE 10
+#define MAX_SEND_QUEUE 20
 #define INVALID_FIELD 0xFFFFFF
 
 #define FILTER_LIFE_MAX 7884000
@@ -172,6 +173,8 @@ struct BroanField_t
 
 	uint32_t m_unPollRate = UPDATE_RATE_SLOW;
 	uint32_t m_unLastUpdate = 0;
+	bool m_bHasValue = false;
+	bool m_bDirty = false;
 
 	// Totally safe blind copy of the incoming value.
 	BroanField_t copyForUpdate(BroanFieldTypes auto const &newVal) const
@@ -186,7 +189,7 @@ struct BroanField_t
 
 	void markDirty()
 	{
-		m_unLastUpdate = millis() - m_unPollRate;
+		m_bDirty = true;
 	}
 
 };
@@ -384,8 +387,8 @@ private:
 	uint32_t lookupFieldIndex( uint8_t opcodeHigh, uint8_t opcodeLow );
 	void handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
 
-	void queueMessage(std::vector<uint8_t>& message);
-	std::string activeModeToString( int code );
+	bool queueMessage(const std::vector<uint8_t>& message);
+	std::string activeModeToString( uint32_t code );
 
 
 protected:
