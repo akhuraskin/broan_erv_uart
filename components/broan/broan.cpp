@@ -12,13 +12,17 @@ void BroanComponent::setup()
 	Component::setup();
 	//esp_log_level_set("broan", ESP_LOG_DEBUG);
 
+	m_vecHeader.clear();
 	m_vecHeader.reserve(5);
 
 	for( int i=0; i<BroanField::MAX_FIELDS; i++ )
 		m_vecFields[i].markDirty();
 
   	if(flow_control_pin_)
+	{
     	this->flow_control_pin_->setup();
+		this->flow_control_pin_->digital_write(false);
+	}
 
 	// Initial state
 #ifdef USE_TEXT_SENSOR
@@ -32,11 +36,12 @@ void BroanComponent::setup()
 
 void BroanComponent::loop()
 {
-	while ( true )
+	int maxFrames = 8;
+	while ( maxFrames-- > 0 )
 	{
 		if( !readHeader() ) break;
 		bool bRead = readMessage();
-		if( !bRead ) break;
+		if( !bRead && m_bHaveHeader ) break; // Waiting for remaining payload bytes
 	}
 
 	replyIfAllowed();
@@ -60,39 +65,78 @@ bool BroanComponent::readHeader()
 {
 	if( m_bHaveHeader )
 	{
-		//ESP_LOGD(TAG, "Recycling header (good)");
-		return true;
-	}
-
-	if( available() < 5 )
-		return false;
-
-	for (uint8_t i = 0; i < 5; i++) {
-		m_vecHeader[i] = read();
-		if( i == 0 && m_vecHeader[i] != 0x01 )
+		if (millis() - m_unHeaderTime > FRAME_TIMEOUT)
 		{
-			ESP_LOGW(TAG, "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
-			return false;
+			ESP_LOGW(TAG, "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], available());
+			if (m_vecHeader.size() >= 2 && m_vecHeader[1] == m_nClientAddress && m_bExpectingReply)
+				m_bExpectingReply = false;
+			m_bHaveHeader = false;
+			m_vecHeader.clear();
 		}
-
-		if( i == 3 && m_vecHeader[i] != 0x01 )
+		else
 		{
-			ESP_LOGW(TAG, "Alignment: Unexpected %02X in position %i", m_vecHeader[i], i);
-			return false;
+			return true;
 		}
 	}
-
-	uint8_t head = m_vecHeader[0];
-	if ( m_vecHeader[1] > 32 || m_vecHeader[2] > 32 )
+	else if (!m_vecHeader.empty() && millis() - m_unHeaderTime > FRAME_TIMEOUT)
 	{
+		ESP_LOGW(TAG, "Partial header timeout (%zu bytes), resyncing", m_vecHeader.size());
+		m_vecHeader.clear();
+	}
+
+	int budget = 64;
+	int dropped = 0;
+	uint8_t firstDropped = 0;
+	while (budget > 0)
+	{
+		while (budget > 0 && m_vecHeader.size() < 5 && available() > 0)
+		{
+			uint8_t byte = 0;
+			if (!read_byte(&byte))
+				return false;
+			--budget;
+			if (m_vecHeader.empty())
+			{
+				if (byte != 0x01)
+				{
+					if (dropped == 0)
+						firstDropped = byte;
+					++dropped;
+					continue;
+				}
+				m_unHeaderTime = millis();
+			}
+			m_vecHeader.push_back(byte);
+		}
+
+		if (dropped > 0)
+		{
+			ESP_LOGW(TAG, "Alignment: Skipped %d unexpected byte(s) before 0x01 (first: %02X)", dropped, firstDropped);
+			dropped = 0;
+		}
+
+		if (m_vecHeader.size() < 5)
+			return false;
+
+		if (m_vecHeader[0] == 0x01 && m_vecHeader[3] == 0x01 && m_vecHeader[1] <= 32 && m_vecHeader[2] <= 32)
+		{
+			m_bHaveHeader = true;
+			m_unHeaderTime = millis();
+			return true;
+		}
+
 		ESP_LOGW(TAG, "Alignment: Unexpected %02X %02X %02X %02X %02X",
 			m_vecHeader[0], m_vecHeader[1], m_vecHeader[2], m_vecHeader[3], m_vecHeader[4]);
-		return false;
+		// Slide window by 1 byte instead of discarding bytes that may contain a valid 0x01 start
+		m_vecHeader.erase(m_vecHeader.begin());
+		while (!m_vecHeader.empty() && m_vecHeader[0] != 0x01)
+			m_vecHeader.erase(m_vecHeader.begin());
+		if (!m_vecHeader.empty())
+			m_unHeaderTime = millis();
+		--budget;
 	}
 
-	m_bHaveHeader = true;
-
-	return true;
+	return false;
 }
 
 void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
@@ -116,12 +160,12 @@ void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
 
 bool BroanComponent::readMessage()
 {
+	if( !m_bHaveHeader || m_vecHeader.size() < 5 )
+		return false;
+
 	uint8_t target = m_vecHeader[1];
 	uint8_t sender = m_vecHeader[2];
 	int len = m_vecHeader[4];
-
-	if( !m_bHaveHeader )
-		return false;
 
 	if( available() < len + 2 )
 	{
@@ -130,6 +174,7 @@ bool BroanComponent::readMessage()
 	}
 
 	m_bHaveHeader = false;
+	m_vecHeader.clear();
 
 	std::vector<uint8_t> message(len);
 
@@ -149,6 +194,8 @@ bool BroanComponent::readMessage()
 	if (checksum != expected_checksum)
 	{
 		ESP_LOGE(TAG, "Checksum mismatch: got %02X, expected %02X", checksum, expected_checksum);
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
 		return false;
 	}
 
@@ -156,6 +203,8 @@ bool BroanComponent::readMessage()
 	if (footer != 0x04)
 	{
 		ESP_LOGE(TAG, "Missing 0x04 footer, incomplete read??");
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
 		return false;
 	}
 
@@ -187,6 +236,12 @@ void esp_log_vector_hex(const char* tag, const std::vector<uint8_t>& message) {
 
 void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::vector<uint8_t>& message)
 {
+	if (message.empty())
+	{
+		ESP_LOGW(TAG, "Ignoring empty message");
+		return;
+	}
+
 	if( target == m_nServerAddress )
 	{
 		if( message[0] == 0x03 )
@@ -233,7 +288,7 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 		case 0x41:
 		{
 			// set register ACK, mark all fields dirty
-			for( int i=1; i<message.size(); i+=2)
+			for( size_t i=1; i + 1 < message.size(); i+=2)
 			{
 				BroanField_t *pField = lookupField(message[i], message[i+1]);
 				if( !pField )
@@ -322,7 +377,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 
 	std::string strBuf;
 
-    while (i < message.size())
+    while (i + 3 <= message.size())
     {
         uint8_t nOpcodeHigh = message[i++];
         uint8_t nOpcodeLow  = message[i++];
@@ -330,31 +385,52 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 		size_t len = message[i++];
 		uint32_t nDataPos = i;
 
+		if (nDataPos + len > message.size())
+		{
+			ESP_LOGW(TAG, "Truncated field %02X%02X (len %zu, remaining %zu)", nOpcodeHigh, nOpcodeLow, len, message.size() - nDataPos);
+			break;
+		}
+
 		i += len;
 
 		uint32_t unField = lookupFieldIndex(nOpcodeHigh, nOpcodeLow);
 		if( unField == INVALID_FIELD )
-			continue;
-
-		BroanField_t *pField = &m_vecFields[unField];
-		if( !pField )
 		{
 			handleUnknownField(nOpcodeHigh, nOpcodeLow, len, nDataPos, message);
 			continue;
 		}
 
+		BroanField_t *pField = &m_vecFields[unField];
+
 		switch( pField->m_nType )
 		{
-			case BroanFieldType::String: 
+			case BroanFieldType::String:
 				strBuf.assign( reinterpret_cast<const char*>(message.data() + nDataPos), len );
 			break;
-			default: 
+			case BroanFieldType::Void:
+				if (len != 0)
+				{
+					ESP_LOGW(TAG, "Void field %02X%02X unexpected length %zu", nOpcodeHigh, nOpcodeLow, len);
+					continue;
+				}
+			break;
+			default:
+			{
+				size_t expectedLen = (pField->m_nType == BroanFieldType::Byte) ? 1 : 4;
+				if (len != expectedLen)
+				{
+					ESP_LOGW(TAG, "Field %02X%02X unexpected length %zu (expected %zu), skipping", nOpcodeHigh, nOpcodeLow, len, expectedLen);
+					continue;
+				}
 				uint32_t oldVal = pField->m_value.m_nValue;
+				pField->m_value.m_nValue = 0;
 				for (size_t b = 0; b < len; ++b)
 					pField->m_value.m_rgBytes[b] = static_cast<char>(message[nDataPos+b]);
-			
+
 				if( oldVal == pField->m_value.m_nValue )
 					continue;
+			}
+			break;
 		}
 
 		
@@ -493,11 +569,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 			break;
 			case BroanField::FirmwareVersion: 
 			{
-				if( !firmware_version_text_sensor_ )
+				if( !firmware_version_text_sensor_ || strBuf.size() < 3 )
 						continue;
 
-				char buf[12];
-				snprintf( buf, sizeof(buf), "%u.%u.%u", strBuf[0], strBuf[1], strBuf[2] );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "%u.%u.%u",
+					static_cast<uint8_t>(strBuf[0]),
+					static_cast<uint8_t>(strBuf[1]),
+					static_cast<uint8_t>(strBuf[2]) );
 				
 				firmware_version_text_sensor_->publish_state(buf);
 			}
@@ -510,11 +589,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 			break;
 			case BroanField::HardwareRevision: 
 			{
-				if( !hardware_revision_text_sensor_ )
+				if( !hardware_revision_text_sensor_ || strBuf.size() < 3 )
 						continue;
 				
-				char buf[12];
-				snprintf( buf, sizeof(buf), "%u.%u.%u", strBuf[0], strBuf[1], strBuf[2] );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "%u.%u.%u",
+					static_cast<uint8_t>(strBuf[0]),
+					static_cast<uint8_t>(strBuf[1]),
+					static_cast<uint8_t>(strBuf[2]) );
 
 				hardware_revision_text_sensor_->publish_state(buf);
 			}
@@ -525,14 +607,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !warning_code_text_sensor_ )
 						continue;
 
-				if( pField->m_value.m_nValue == -1 )
+				if( pField->m_value.m_nValue == 0xFFFFFFFFu )
 				{
 					warning_code_text_sensor_->publish_state("OK");
 					break;
 				}
 				
-				char buf[12];
-				snprintf( buf, sizeof(buf), "W%u", pField->m_value.m_nValue );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "W%u", static_cast<unsigned>(pField->m_value.m_nValue) );
 
 				warning_code_text_sensor_->publish_state(buf);
 			}
@@ -542,14 +624,14 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !fault_code_text_sensor_ )
 						continue;
 
-				if( pField->m_value.m_nValue == -1 )
+				if( pField->m_value.m_nValue == 0xFFFFFFFFu )
 				{
 					fault_code_text_sensor_->publish_state("OK");
 					break;
 				}
 				
-				char buf[12];
-				snprintf( buf, sizeof(buf), "E%u", pField->m_value.m_nValue );
+				char buf[16];
+				snprintf( buf, sizeof(buf), "E%u", static_cast<unsigned>(pField->m_value.m_nValue) );
 
 				fault_code_text_sensor_->publish_state(buf);
 			}
@@ -658,28 +740,37 @@ void BroanComponent::handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow,
 
 }
 
-void BroanComponent::send(const std::vector<uint8_t>& vecMessage)
+bool BroanComponent::send(const std::vector<uint8_t>& vecMessage)
 {
 #ifndef LISTEN_ONLY
+	if (vecMessage.size() > 255)
+	{
+		ESP_LOGE(TAG, "Refusing to send oversized message (%zu bytes)", vecMessage.size());
+		return false;
+	}
+
+	std::vector<uint8_t> frame;
+	frame.reserve(vecMessage.size() + 7);
+	frame.push_back(0x01);
+	frame.push_back(m_nServerAddress);
+	frame.push_back(m_nClientAddress);
+	frame.push_back(0x01);
+	frame.push_back(static_cast<uint8_t>(vecMessage.size()));
+	frame.insert(frame.end(), vecMessage.begin(), vecMessage.end());
+	frame.push_back(calculateChecksum(m_nClientAddress, m_nServerAddress, vecMessage));
+	frame.push_back(0x04);
+
  	if(flow_control_pin_)
     	flow_control_pin_->digital_write(true);
 
-	uint8_t header = 0x01;
-	uint8_t alignment = 0x01;
-	uint8_t footer = 0x04;
-	write(header);
-	write(m_nServerAddress);
-	write(m_nClientAddress);
-	write(alignment);
-	write((uint8_t)vecMessage.size());
-	for (auto b : vecMessage) write(b);
-	write(calculateChecksum(m_nClientAddress, m_nServerAddress, vecMessage));
-	write(footer);
-
+	write_array(frame);
 	flush();
 
  	if(flow_control_pin_)
     	flow_control_pin_->digital_write(false);
+	return true;
+#else
+	return false;
 #endif
 }
 
