@@ -40,7 +40,10 @@ switch:
       id: humcontrol
       on_turn_on:               # if we're turning it on, send the current humidity right now
         then:
-          lambda: id(mybroan).setCurrentHumidity(id(myhumidity).state);
+          lambda: |-
+            if (id(myhumidity).has_state() && std::isfinite(id(myhumidity).state)) {
+              id(mybroan).setCurrentHumidity(id(myhumidity).state);
+            }
 
 sensor:
   - platform: broan
@@ -60,8 +63,8 @@ sensor:
     on_value:                    # when we get an update, send to the ERV 
       then:                      # if humidty control mode is on
         lambda: |-
-          if (id(humcontrol).state) {
-            id(mybroan).setCurrentHumidity(id(myhumidity).state);
+          if (id(humcontrol).state && std::isfinite(x)) {
+            id(mybroan).setCurrentHumidity(x);
           }
 button:
   - platform: broan
