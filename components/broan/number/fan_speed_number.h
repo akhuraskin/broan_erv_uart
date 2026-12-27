@@ -3,8 +3,6 @@
 #include "esphome/components/number/number.h"
 #include "../broan.h"
 
-class BroanComponent;
-
 namespace esphome {
 namespace broan {
 

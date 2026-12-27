@@ -3,8 +3,6 @@
 #include "esphome/components/switch/switch.h"
 #include "../broan.h"
 
-class BroanComponent;
-
 namespace esphome {
 namespace broan {
 
