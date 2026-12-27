@@ -8,19 +8,23 @@ from esphome.const import (
 
 from .. import CONF_BROAN_ID, BroanComponent, broan_ns
 
+DEPENDENCIES = ["broan"]
+
 FanModeSelect = broan_ns.class_("FanModeSelect", select.Select)
 
 CONF_FAN_MODE = 'fan_mode'
 
-CONFIG_SCHEMA = {
-    cv.GenerateID(CONF_BROAN_ID): cv.use_id(BroanComponent),
+CONFIG_SCHEMA = cv.Schema(
+    {
+        cv.GenerateID(CONF_BROAN_ID): cv.use_id(BroanComponent),
 
-    cv.Optional(CONF_FAN_MODE): select.select_schema(
-        FanModeSelect,
-        entity_category=ENTITY_CATEGORY_CONFIG,
-        icon=ICON_GAUGE,
-    ),
-}
+        cv.Optional(CONF_FAN_MODE): select.select_schema(
+            FanModeSelect,
+            entity_category=ENTITY_CATEGORY_CONFIG,
+            icon=ICON_GAUGE,
+        ),
+    }
+)
 
 
 async def to_code(config):
