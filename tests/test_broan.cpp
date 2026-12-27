@@ -133,10 +133,14 @@ struct TestRig {
     broan.setup();
   }
 
+  void send_erv(const std::vector<uint8_t> &payload) {
+    broan.feed(make_erv_frame(payload));
+    broan.loop();
+  }
+
   // Bring ERV online via 0x02 ping and drain any initial queued read batches
   void handshake_and_grant() {
-    broan.feed(make_erv_frame({0x02, 'P', 'i', 'n', 'g'}));
-    broan.loop();
+    send_erv({0x02, 'P', 'i', 'n', 'g'});
     broan.tx_frames.clear();
   }
 
@@ -338,8 +342,7 @@ void test_initial_zero_publishes_once() {
   append_tlv_f32(p, 0x05, 0x10, 0.0f);  // SupplyCFM = 0
   append_tlv_f32(p, 0x23, 0x50, 0.0f);  // Wattage = 0
 
-  r.broan.feed(make_erv_frame(p));
-  r.broan.loop();
+  r.send_erv(p);
   EXPECT_EQ(r.active_mode.published.size(), 1u);
   EXPECT_EQ(r.active_mode.last(), std::string("Idle"));
   EXPECT_EQ(r.supply_cfm.published.size(), 1u);
@@ -347,8 +350,7 @@ void test_initial_zero_publishes_once() {
   EXPECT_EQ(r.power.published.size(), 1u);
 
   // Sending the exact same zero values again must not re-publish
-  r.broan.feed(make_erv_frame(p));
-  r.broan.loop();
+  r.send_erv(p);
   EXPECT_EQ(r.active_mode.published.size(), 1u);
   EXPECT_EQ(r.supply_cfm.published.size(), 1u);
   EXPECT_EQ(r.power.published.size(), 1u);
@@ -366,17 +368,14 @@ void test_malformed_field_lengths_rejected() {
       0x00, 0x20, 0x06, 1, 2, 3, 4, 5, 6,             // FanMode len=6 (invalid)
       0x05, 0x10, 0x04, 0x00, 0x00, 0x20, 0x42,       // Valid SupplyCFM = 40.0f
   };
-  r.broan.feed(make_erv_frame(bad));
-  r.broan.loop();
+  r.send_erv(bad);
   EXPECT_TRUE(!r.power.has_value());
   EXPECT_TRUE(!r.fan_mode.has_value());
   EXPECT_TRUE(r.supply_cfm.has_value());
   EXPECT_NEAR(r.supply_cfm.last(), 40.0f, 0.01f);
 
   // 2) Truncated TLV claiming len=10 when only 2 bytes remain
-  std::vector<uint8_t> trunc = {0x21, 0x06, 0x10, 0x0A, 0x00, 0x00};
-  r.broan.feed(make_erv_frame(trunc));
-  r.broan.loop();
+  r.send_erv({0x21, 0x06, 0x10, 0x0A, 0x00, 0x00});
   EXPECT_TRUE(!r.exhaust_cfm.has_value());
 }
 
@@ -391,8 +390,7 @@ void test_filter_life_fault_codes_and_version_bounds() {
   append_tlv_u32(p, 0x1A, 0x00, 2u);                              // Warning W2
   append_tlv_str(p, 0x01, 0x00, std::string("\x01\x02", 2));      // Too short (<3) -> skipped
   append_tlv_str(p, 0x01, 0x60, std::string("\x02\x00\x05", 3));  // Valid HW rev 2.0.5
-  r.broan.feed(make_erv_frame(p));
-  r.broan.loop();
+  r.send_erv(p);
 
   EXPECT_EQ(r.filter_life.last(), 91.0f);
   EXPECT_EQ(r.fault_code.last(), std::string("OK"));
@@ -404,8 +402,7 @@ void test_filter_life_fault_codes_and_version_bounds() {
   std::vector<uint8_t> p2 = {0x21};
   append_tlv_u32(p2, 0x08, 0x30, static_cast<uint32_t>(-86400));
   append_tlv_u32(p2, 0x17, 0x00, 1u);
-  r.broan.feed(make_erv_frame(p2));
-  r.broan.loop();
+  r.send_erv(p2);
 
   EXPECT_EQ(r.filter_life.last(), -1.0f);
   EXPECT_EQ(r.fault_code.last(), std::string("E1"));
@@ -418,15 +415,13 @@ void test_fan_speed_boot_order_publish() {
 
   std::vector<uint8_t> p1 = {0x21};
   append_tlv_f32(p1, 0x06, 0x22, 80.0f);  // CFMIn_Medium arrives first
-  r.broan.feed(make_erv_frame(p1));
-  r.broan.loop();
+  r.send_erv(p1);
   EXPECT_TRUE(!r.fan_speed.has_value());  // Must NOT publish NaN
 
   std::vector<uint8_t> p2 = {0x21};
   append_tlv_f32(p2, 0x0A, 0x50, 40.0f);  // CFMIn_Min
   append_tlv_f32(p2, 0x0E, 0x50, 120.0f); // CFMIn_Max
-  r.broan.feed(make_erv_frame(p2));
-  r.broan.loop();
+  r.send_erv(p2);
 
   EXPECT_TRUE(r.fan_speed.has_value());
   EXPECT_NEAR(r.fan_speed.last(), 50.0f, 0.01f);
@@ -444,8 +439,7 @@ void test_set_fan_speed_unbalanced_and_nan() {
   append_tlv_f32(limits, 0x0E, 0x50, 120.0f);  // CFMIn_Max
   append_tlv_f32(limits, 0x0B, 0x50, 50.0f);   // CFMOut_Min
   append_tlv_f32(limits, 0x0F, 0x50, 150.0f);  // CFMOut_Max
-  r.broan.feed(make_erv_frame(limits));
-  r.broan.loop();
+  r.send_erv(limits);
 
   // NaN and inf must be rejected
   r.broan.setFanSpeed(std::numeric_limits<float>::quiet_NaN());
@@ -492,8 +486,7 @@ void test_set_fan_mode_away_ovr_and_unknown() {
   // ERV reports Min (0x09)
   std::vector<uint8_t> p = {0x21};
   append_tlv_u8(p, 0x00, 0x20, BroanFanMode::Min);
-  r.broan.feed(make_erv_frame(p));
-  r.broan.loop();
+  r.send_erv(p);
   EXPECT_EQ(r.fan_mode.last(), std::string("min"));
 
   // Selecting "ovr" or unknown string must NOT write Off and must republish "min"
