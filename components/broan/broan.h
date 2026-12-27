@@ -82,8 +82,8 @@ enum BroanFieldType
 
 enum BroanCFMMode
 {
-	Input = 1 >> 0,
-	Output = 1 >> 1,
+	Input = 1 << 0,
+	Output = 1 << 1,
 	Both = BroanCFMMode::Input | BroanCFMMode::Output,
 };
 
@@ -175,15 +175,29 @@ struct BroanField_t
 	uint32_t m_unLastUpdate = 0;
 	bool m_bHasValue = false;
 	bool m_bDirty = false;
+	bool m_bValid = true;
 
-	// Totally safe blind copy of the incoming value.
 	BroanField_t copyForUpdate(BroanFieldTypes auto const &newVal) const
 	{
+		static_assert(sizeof(float) == 4, "Expected 32-bit float");
 		BroanField_t copy = *this;
+		copy.m_value.m_nValue = 0;
 
-		size_t len = (m_nType == static_cast<uint8_t>(BroanFieldType::Byte)) ? 1 : 4;
-		std::memcpy(copy.m_value.m_rgBytes, &newVal, len);
+		using T = std::decay_t<decltype(newVal)>;
+		const bool validType =
+			(m_nType == static_cast<uint8_t>(BroanFieldType::Byte) && std::is_same_v<T, uint8_t>) ||
+			(m_nType == static_cast<uint8_t>(BroanFieldType::Int) && std::is_same_v<T, uint32_t>) ||
+			(m_nType == static_cast<uint8_t>(BroanFieldType::Float) && std::is_same_v<T, float>);
+		if (!validType)
+		{
+			ESP_LOGE("broan", "Type mismatch in copyForUpdate for %02X%02X (field type %u, sizeof(T)=%zu)",
+				m_nOpcodeHigh, m_nOpcodeLow, m_nType, sizeof(T));
+			copy.m_bValid = false;
+			return copy;
+		}
 
+		copy.m_bValid = true;
+		std::memcpy(copy.m_value.m_rgBytes, &newVal, sizeof(T));
 		return copy;
 	}
 
@@ -377,10 +391,13 @@ private:
 	void replyIfAllowed();
 	void runTasks();
 	void parseBroanFields(const std::vector<uint8_t>& message);
+	void publishFanSpeed();
 	void writeRegisters( const std::vector<BroanField_t> &values );
 
 	float remap(float flIn, float flInMin, float flInMax, float flOutMin, float flOutMax) {
-  		return (flIn - flInMin) * (flOutMax - flOutMin) / (flInMax - flInMin) + flOutMin;
+		if (flInMax == flInMin)
+			return flOutMin;
+		return (flIn - flInMin) * (flOutMax - flOutMin) / (flInMax - flInMin) + flOutMin;
 	}
 
 	BroanField_t* lookupField( uint8_t opcodeHigh, uint8_t opcodeLow );
@@ -388,6 +405,7 @@ private:
 	void handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message );
 
 	bool queueMessage(const std::vector<uint8_t>& message);
+	std::string fanModeToString( uint8_t code );
 	std::string activeModeToString( uint32_t code );
 
 

@@ -134,19 +134,40 @@ bool BroanComponent::readHeader()
 
 void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
 {
+	if (values.empty())
+		return;
+
 	std::vector<uint8_t> message;
 
 	message.push_back(0x40); // Write
 
-	for( BroanField_t value : values )
+	for( const BroanField_t &value : values )
 	{
+		if (!value.m_bValid)
+		{
+			ESP_LOGE(TAG, "Skipping invalid register write for %02X%02X", value.m_nOpcodeHigh, value.m_nOpcodeLow);
+			continue;
+		}
+		uint8_t len = 0;
+		switch (value.m_nType)
+		{
+			case BroanFieldType::Byte: len = 0x01; break;
+			case BroanFieldType::Int:
+			case BroanFieldType::Float: len = 0x04; break;
+			case BroanFieldType::Void: len = 0x00; break;
+			default:
+				ESP_LOGW(TAG, "Skipping write for non-writable field %02X%02X (type %u)", value.m_nOpcodeHigh, value.m_nOpcodeLow, value.m_nType);
+				continue;
+		}
 		message.push_back( value.m_nOpcodeHigh );
 		message.push_back( value.m_nOpcodeLow );
-		uint8_t len = value.m_nType == BroanFieldType::Byte ? 0x01 : 0x04;
 		message.push_back( len );
 		for( int i=0; i<len; i++ )
-			message.push_back( value.m_value.m_rgBytes[i] );
+			message.push_back( static_cast<uint8_t>(value.m_value.m_rgBytes[i]) );
 	}
+
+	if (message.size() <= 1)
+		return;
 
 	queueMessage( message );
 }
@@ -459,24 +480,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !fan_mode_select_ )
 					continue;
 
-				std::string strMode;
-				switch( pField->m_value.m_chValue )
-				{
-					case BroanFanMode::Ovr: strMode = "ovr"; break;
-					case BroanFanMode::Intermittent: strMode = "int"; break;
-					case BroanFanMode::Min: strMode = "min"; break;
-					case BroanFanMode::Max: strMode = "max"; break;
-					case BroanFanMode::Manual: strMode = "manual"; break;
-					case BroanFanMode::Turbo: strMode = "turbo"; break;
-					case BroanFanMode::Humidity: strMode = "humidity"; break;
-					case BroanFanMode::Recirculate: strMode = "recirculate"; break;
-					case BroanFanMode::Smart: strMode = "smart"; break;
-					case BroanFanMode::Auto: strMode = "auto"; break;
-
-					default: strMode = "off"; break;
-				}
-
-				fan_mode_select_->publish_state( strMode );
+				fan_mode_select_->publish_state( fanModeToString(pField->m_value.m_chValue) );
 			}
 			break;
 #endif
@@ -551,15 +555,9 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 
 			// @todo: We don't support unbalanced values here currently....
 			case BroanField::CFMIn_Medium:
-			{
-				if( !fan_speed_number_ )
-					continue;
-
-				float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
-				float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
-				float flAdjusted = remap( pField->m_value.m_flValue, flMin, flMax, 0.f, 100.f );
-				fan_speed_number_->publish_state(flAdjusted);
-			}
+			case BroanField::CFMIn_Min:
+			case BroanField::CFMIn_Max:
+				publishFanSpeed();
 			break;
 
 			case BroanField::IntModeDuration:
@@ -693,6 +691,27 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				break;
 		}
     }
+}
+
+void BroanComponent::publishFanSpeed()
+{
+#ifdef USE_NUMBER
+	if( !fan_speed_number_ )
+		return;
+	if( !m_vecFields[CFMIn_Medium].m_bHasValue || !m_vecFields[CFMIn_Min].m_bHasValue || !m_vecFields[CFMIn_Max].m_bHasValue )
+		return;
+
+	float flMin = m_vecFields[CFMIn_Min].m_value.m_flValue;
+	float flMax = m_vecFields[CFMIn_Max].m_value.m_flValue;
+	float flMed = m_vecFields[CFMIn_Medium].m_value.m_flValue;
+	if( !std::isfinite(flMin) || !std::isfinite(flMax) || !std::isfinite(flMed) )
+		return;
+	if( !(flMin > 0.f && flMax > flMin) )
+		return;
+
+	float flAdjusted = std::clamp( remap( flMed, flMin, flMax, 0.f, 100.f ), 0.f, 100.f );
+	fan_speed_number_->publish_state(flAdjusted);
+#endif
 }
 
 void BroanComponent::handleUnknownField(uint8_t nOpcodeHigh, uint8_t nOpcodeLow, uint8_t len, uint32_t i, const std::vector<uint8_t>& message )
@@ -921,6 +940,24 @@ void BroanComponent::runTasks()
 
 	}
 #endif
+}
+
+std::string BroanComponent::fanModeToString( uint8_t code )
+{
+	switch( code )
+	{
+		case BroanFanMode::Ovr: return "ovr";
+		case BroanFanMode::Intermittent: return "int";
+		case BroanFanMode::Min: return "min";
+		case BroanFanMode::Max: return "max";
+		case BroanFanMode::Manual: return "manual";
+		case BroanFanMode::Turbo: return "turbo";
+		case BroanFanMode::Humidity: return "humidity";
+		case BroanFanMode::Recirculate: return "recirculate";
+		case BroanFanMode::Smart: return "smart";
+		case BroanFanMode::Auto: return "auto";
+		default: return "off";
+	}
 }
 
 std::string BroanComponent::activeModeToString( uint32_t code )
