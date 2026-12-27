@@ -48,6 +48,7 @@ namespace esphome {
 namespace broan {
 
 #define CONTROL_TIMEOUT 5000
+#define FRAME_TIMEOUT 250
 #define UPDATE_RATE 1000
 #define HEARTBEAT_RATE 10000
 
@@ -340,6 +341,7 @@ private:
 
 	uint32_t m_nLastHadControl = 0;
 	uint32_t m_unLastHeartbeat = 0; // Next time to send heartbeat
+	uint32_t m_unHeaderTime = 0;
 
 	bool m_bERVReady = false;
 
@@ -367,7 +369,7 @@ private:
 	bool readHeader();
 	bool readMessage();
 	void handleMessage(uint8_t sender, uint8_t target, const std::vector<uint8_t>& message);
-	void send(const std::vector<uint8_t>& msg);
+	bool send(const std::vector<uint8_t>& msg);
 	uint8_t calculateChecksum(uint8_t sender, uint8_t receiver, const std::vector<uint8_t>& message);
 	void replyIfAllowed();
 	void runTasks();
