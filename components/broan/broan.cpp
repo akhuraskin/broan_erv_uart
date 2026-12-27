@@ -483,7 +483,7 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if (pField->m_nType == BroanFieldType::Byte)
 					validLen = (len == 1);
 				else if (pField->m_nType == BroanFieldType::Int)
-					validLen = (len == 1 || len == 4);
+					validLen = (len == 4) || (len == 1 && (unField == BroanField::BaseMode || unField == BroanField::ActiveMode));
 				else
 					validLen = (len == 4);
 				if (!validLen)

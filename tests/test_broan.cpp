@@ -595,7 +595,7 @@ void test_update_rate_once_retry_cap() {
   EXPECT_EQ(model_polls, MAX_ONCE_RETRIES);
 }
 
-// 19. Int fields accept both 1-byte (e.g. BaseMode 02 20, ActiveMode 07 20) and 4-byte replies, rejecting invalid lengths
+// 19. BaseMode/ActiveMode accept both 1-byte and 4-byte replies; other Int fields require 4 bytes
 void test_int_field_accepts_1_and_4_bytes() {
   TestRig r;
   r.handshake_and_grant();
@@ -610,10 +610,22 @@ void test_int_field_accepts_1_and_4_bytes() {
   EXPECT_TRUE(r.active_mode.has_value());
   EXPECT_EQ(r.active_mode.last(), std::string("Running"));
 
-  // Invalid 2-byte Int reply must still be rejected
-  std::vector<uint8_t> p2 = {0x21, 0x02, 0x20, 0x02, 0x09, 0x00};
-  r.send_erv(p2);
-  EXPECT_EQ(r.base_mode.last(), std::string("8"));
+  // 4-byte BaseMode (0x09) and 4-byte ActiveMode (0x02 = "Max") also work
+  std::vector<uint8_t> p4 = {0x21};
+  append_tlv_u32(p4, 0x02, 0x20, 9);
+  append_tlv_u32(p4, 0x07, 0x20, 2);
+  r.send_erv(p4);
+  EXPECT_EQ(r.base_mode.last(), std::string("9"));
+  EXPECT_EQ(r.active_mode.last(), std::string("Max"));
+
+  // Invalid 2-byte BaseMode and 1-byte FaultCode/WarningCode (0xFF) must be rejected
+  std::vector<uint8_t> p_bad = {0x21, 0x02, 0x20, 0x02, 0x0A, 0x00};
+  append_tlv_u8(p_bad, 0x17, 0x00, 0xFF);  // FaultCode len=1 -> must not publish E255
+  append_tlv_u8(p_bad, 0x1A, 0x00, 0xFF);  // WarningCode len=1 -> must not publish W255
+  r.send_erv(p_bad);
+  EXPECT_EQ(r.base_mode.last(), std::string("9"));
+  EXPECT_TRUE(!r.fault_code.has_value());
+  EXPECT_TRUE(!r.warning_code.has_value());
 }
 
 // 20. Complete buffered frame is NOT dropped after a slow loop exceeding FRAME_TIMEOUT
