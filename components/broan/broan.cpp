@@ -58,7 +58,8 @@ bool BroanComponent::readHeader()
 {
 	if( m_bHaveHeader )
 	{
-		if (millis() - m_unHeaderTime > FRAME_TIMEOUT)
+		if (static_cast<int>(available()) < static_cast<int>(m_vecHeader[4]) + 2 &&
+			millis() - m_unHeaderTime > FRAME_TIMEOUT)
 		{
 			ESP_LOGW(TAG, "Partial frame timeout (expected %u payload bytes, have %d), resyncing", m_vecHeader[4], static_cast<int>(available()));
 			if (m_vecHeader.size() >= 2 && m_vecHeader[1] == m_nClientAddress && m_bExpectingReply)
@@ -478,10 +479,16 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 			break;
 			default:
 			{
-				size_t expectedLen = (pField->m_nType == BroanFieldType::Byte) ? 1 : 4;
-				if (len != expectedLen)
+				bool validLen = false;
+				if (pField->m_nType == BroanFieldType::Byte)
+					validLen = (len == 1);
+				else if (pField->m_nType == BroanFieldType::Int)
+					validLen = (len == 1 || len == 4);
+				else
+					validLen = (len == 4);
+				if (!validLen)
 				{
-					ESP_LOGW(TAG, "Field %02X%02X unexpected length %zu (expected %zu), skipping", nOpcodeHigh, nOpcodeLow, len, expectedLen);
+					ESP_LOGW(TAG, "Field %02X%02X unexpected length %zu (type %u), skipping", nOpcodeHigh, nOpcodeLow, len, pField->m_nType);
 					continue;
 				}
 				uint32_t oldVal = pField->m_value.m_nValue;
