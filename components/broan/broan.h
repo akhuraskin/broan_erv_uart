@@ -48,6 +48,7 @@ namespace esphome {
 namespace broan {
 
 #define CONTROL_TIMEOUT 5000
+#define REPLY_TIMEOUT 1000
 #define FRAME_TIMEOUT 250
 #define UPDATE_RATE 1000
 #define HEARTBEAT_RATE 10000
@@ -59,6 +60,7 @@ namespace broan {
 
 #define MAX_REQUEST_SIZE 10
 #define MAX_SEND_QUEUE 20
+#define MAX_ONCE_RETRIES 5
 #define INVALID_FIELD 0xFFFFFF
 
 #define FILTER_LIFE_MAX 7884000
@@ -173,6 +175,7 @@ struct BroanField_t
 
 	uint32_t m_unPollRate = UPDATE_RATE_SLOW;
 	uint32_t m_unLastUpdate = 0;
+	uint8_t m_unOnceRetries = 0;
 	bool m_bHasValue = false;
 	bool m_bDirty = false;
 	bool m_bValid = true;
@@ -359,6 +362,7 @@ private:
 	uint32_t m_nLastHadControl = 0;
 	uint32_t m_unLastHeartbeat = 0; // Next time to send heartbeat
 	uint32_t m_unHeaderTime = 0;
+	uint32_t m_unReplyStartTime = 0;
 
 	bool m_bERVReady = false;
 

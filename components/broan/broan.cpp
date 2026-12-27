@@ -111,7 +111,7 @@ bool BroanComponent::readHeader()
 		if (m_vecHeader.size() < 5)
 			return false;
 
-		if (m_vecHeader[0] == 0x01 && m_vecHeader[3] == 0x01 && m_vecHeader[1] <= 32 && m_vecHeader[2] <= 32)
+		if (m_vecHeader[0] == 0x01 && m_vecHeader[3] == 0x01 && m_vecHeader[1] <= 32 && m_vecHeader[2] <= 32 && m_vecHeader[4] > 0)
 		{
 			m_bHaveHeader = true;
 			m_unHeaderTime = millis();
@@ -136,6 +136,11 @@ void BroanComponent::writeRegisters( const std::vector<BroanField_t> &values )
 {
 	if (values.empty())
 		return;
+	if (!m_bERVReady)
+	{
+		ESP_LOGW(TAG, "ERV not ready, skipping register write");
+		return;
+	}
 
 	std::vector<uint8_t> message;
 
@@ -192,29 +197,36 @@ bool BroanComponent::readMessage()
 
 	std::vector<uint8_t> message(len);
 
-	for (uint8_t i = 0; i < len; i++)
+	if (!read_array(message.data(), len))
 	{
-		if (!available())
-		{
-			ESP_LOGE(TAG, "Exhausted ring buffer somehow");
-			return false;
-		}
-
-		message[i] = read();
-	}
-
-	uint8_t checksum = read();
-	uint8_t expected_checksum = calculateChecksum(sender, target, message);
-	if (checksum != expected_checksum)
-	{
-		ESP_LOGE(TAG, "Checksum mismatch: got %02X, expected %02X", checksum, expected_checksum);
+		ESP_LOGE(TAG, "Failed to read %d payload bytes from UART", len);
 		if (target == m_nClientAddress && m_bExpectingReply)
 			m_bExpectingReply = false;
 		return false;
 	}
 
-	uint8_t footer = read();
-	if (footer != 0x04)
+	uint8_t checksum = 0;
+	if (!read_byte(&checksum))
+	{
+		ESP_LOGE(TAG, "Failed to read checksum byte from UART");
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
+		return false;
+	}
+	uint8_t expected_checksum = calculateChecksum(sender, target, message);
+	if (checksum != expected_checksum)
+	{
+		ESP_LOGE(TAG, "Checksum mismatch: got %02X, expected %02X", checksum, expected_checksum);
+		uint8_t next = 0;
+		if (peek_byte(&next) && next == 0x04)
+			read_byte(&next);
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
+		return false;
+	}
+
+	uint8_t footer = 0;
+	if (!read_byte(&footer) || footer != 0x04)
 	{
 		ESP_LOGE(TAG, "Missing 0x04 footer, incomplete read??");
 		if (target == m_nClientAddress && m_bExpectingReply)
@@ -253,6 +265,8 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 	if (message.empty())
 	{
 		ESP_LOGW(TAG, "Ignoring empty message");
+		if (target == m_nClientAddress && m_bExpectingReply)
+			m_bExpectingReply = false;
 		return;
 	}
 
@@ -327,7 +341,9 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 			break;
 		}
 #ifdef LISTEN_ONLY
+		case 0x03:
 		case 0x20:
+		case 0x40:
 			break;
 #endif
 		default:
@@ -342,6 +358,9 @@ void BroanComponent::handleMessage(uint8_t sender, uint8_t target, const std::ve
 
 void BroanComponent::replyIfAllowed()
 {
+#ifdef LISTEN_ONLY
+	return;
+#endif
 	uint32_t time = millis();
 	if( time - m_nLastHadControl > CONTROL_TIMEOUT )
 	{
@@ -357,6 +376,12 @@ void BroanComponent::replyIfAllowed()
 		m_nLastHadControl = time;
 	}
 
+	if (m_bExpectingReply && (time - m_unReplyStartTime > REPLY_TIMEOUT))
+	{
+		ESP_LOGW(TAG, "Reply timeout after %ims, clearing expecting-reply state", REPLY_TIMEOUT);
+		m_bExpectingReply = false;
+	}
+
 	if( !m_bHaveControl || m_bExpectingReply )
 		return;
 
@@ -367,6 +392,7 @@ void BroanComponent::replyIfAllowed()
 		if (sent)
 		{
 			m_bExpectingReply = true;
+			m_unReplyStartTime = time;
 			m_bHaveSentMessage = true;
 		}
 		return;
@@ -480,7 +506,9 @@ void BroanComponent::parseBroanFields(const std::vector<uint8_t>& message)
 				if( !fan_mode_select_ )
 					continue;
 
-				fan_mode_select_->publish_state( fanModeToString(pField->m_value.m_chValue) );
+				std::string modeStr = fanModeToString(pField->m_value.m_chValue);
+				if (!modeStr.empty())
+					fan_mode_select_->publish_state( modeStr );
 			}
 			break;
 #endif
@@ -806,6 +834,7 @@ bool BroanComponent::send(const std::vector<uint8_t>& vecMessage)
     	flow_control_pin_->digital_write(false);
 	return true;
 #else
+	(void)vecMessage;
 	return false;
 #endif
 }
@@ -842,6 +871,9 @@ uint32_t BroanComponent::lookupFieldIndex( uint8_t opcodeHigh, uint8_t opcodeLow
 
 void BroanComponent::runTasks()
 {
+#ifdef LISTEN_ONLY
+	return;
+#endif
 	uint32_t time = millis();
 
 	if( m_bERVReady )
@@ -887,6 +919,17 @@ void BroanComponent::runTasks()
 			{
 				m_vecFields[idx].m_unLastUpdate = time;
 				m_vecFields[idx].m_bDirty = false;
+				if (m_vecFields[idx].m_unPollRate == UPDATE_RATE_ONCE)
+				{
+					m_vecFields[idx].m_unOnceRetries++;
+					if (m_vecFields[idx].m_unOnceRetries >= MAX_ONCE_RETRIES)
+					{
+						ESP_LOGD(TAG, "Field %02X%02X did not respond after %u attempts, disabling poll",
+							m_vecFields[idx].m_nOpcodeHigh, m_vecFields[idx].m_nOpcodeLow,
+							static_cast<unsigned>(m_vecFields[idx].m_unOnceRetries));
+						m_vecFields[idx].m_unPollRate = UPDATE_RATE_NEVER;
+					}
+				}
 			}
 		}
 
@@ -946,6 +989,7 @@ std::string BroanComponent::fanModeToString( uint8_t code )
 {
 	switch( code )
 	{
+		case BroanFanMode::Off: return "off";
 		case BroanFanMode::Ovr: return "ovr";
 		case BroanFanMode::Intermittent: return "int";
 		case BroanFanMode::Min: return "min";
@@ -956,7 +1000,9 @@ std::string BroanComponent::fanModeToString( uint8_t code )
 		case BroanFanMode::Recirculate: return "recirculate";
 		case BroanFanMode::Smart: return "smart";
 		case BroanFanMode::Auto: return "auto";
-		default: return "off";
+		default:
+			ESP_LOGW(TAG, "Unknown fan mode code 0x%02X", code);
+			return "";
 	}
 }
 

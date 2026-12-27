@@ -32,7 +32,11 @@ void BroanComponent::setFanMode( std::string mode )
 		ESP_LOGW("broan", "Ignoring manual selection of 'ovr' mode (hardware override only)");
 #ifdef USE_SELECT
 		if (fan_mode_select_ && m_vecFields[FanMode].m_bHasValue)
-			fan_mode_select_->publish_state(fanModeToString(m_vecFields[FanMode].m_value.m_chValue));
+		{
+			std::string cur = fanModeToString(m_vecFields[FanMode].m_value.m_chValue);
+			if (!cur.empty())
+				fan_mode_select_->publish_state(cur);
+		}
 #endif
 		return;
 	}
@@ -41,7 +45,11 @@ void BroanComponent::setFanMode( std::string mode )
 		ESP_LOGW("broan", "Ignoring unknown fan mode '%s'", mode.c_str());
 #ifdef USE_SELECT
 		if (fan_mode_select_ && m_vecFields[FanMode].m_bHasValue)
-			fan_mode_select_->publish_state(fanModeToString(m_vecFields[FanMode].m_value.m_chValue));
+		{
+			std::string cur = fanModeToString(m_vecFields[FanMode].m_value.m_chValue);
+			if (!cur.empty())
+				fan_mode_select_->publish_state(cur);
+		}
 #endif
 		return;
 	}
@@ -150,6 +158,11 @@ void BroanComponent::setFanSpeedCFM( BroanFanMode mode, BroanCFMMode direction, 
 // and if all this is necessary.
 void BroanComponent::resetFilter()
 {
+	if (!m_bERVReady)
+	{
+		ESP_LOGW("broan", "ERV not ready, skipping filter reset");
+		return;
+	}
 	if (m_vecSendQueue.size() + 3 > MAX_SEND_QUEUE)
 	{
 		ESP_LOGW("broan", "Queue too full (%zu/%d) for 3-step filter reset, skipping", m_vecSendQueue.size(), MAX_SEND_QUEUE);
