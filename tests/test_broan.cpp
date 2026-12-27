@@ -107,7 +107,7 @@ struct TestRig {
   sensor::Sensor power, temp_in, temp_out, filter_life, supply_cfm, exhaust_cfm;
   select::Select fan_mode;
   number::Number fan_speed, humidity_setpoint, intermittent_period;
-  text_sensor::TextSensor fault_code, warning_code, active_mode, fw_version, hw_rev, model;
+  text_sensor::TextSensor fault_code, warning_code, active_mode, base_mode, fw_version, hw_rev, model;
   switch_::Switch humidity_control;
 
   TestRig() {
@@ -126,6 +126,7 @@ struct TestRig {
     broan.set_fault_code_text_sensor(&fault_code);
     broan.set_warning_code_text_sensor(&warning_code);
     broan.set_active_mode_text_sensor(&active_mode);
+    broan.set_base_mode_text_sensor(&base_mode);
     broan.set_firmware_version_text_sensor(&fw_version);
     broan.set_hardware_revision_text_sensor(&hw_rev);
     broan.set_model_text_sensor(&model);
@@ -594,6 +595,62 @@ void test_update_rate_once_retry_cap() {
   EXPECT_EQ(model_polls, MAX_ONCE_RETRIES);
 }
 
+// 19. BaseMode/ActiveMode accept both 1-byte and 4-byte replies; other Int fields require 4 bytes
+void test_int_field_accepts_1_and_4_bytes() {
+  TestRig r;
+  r.handshake_and_grant();
+
+  // 1-byte BaseMode (0x08) and 1-byte ActiveMode (0x01 = "Running")
+  std::vector<uint8_t> p1 = {0x21};
+  append_tlv_u8(p1, 0x02, 0x20, 8);  // BaseMode len=1
+  append_tlv_u8(p1, 0x07, 0x20, 1);  // ActiveMode len=1 -> "Running"
+  r.send_erv(p1);
+  EXPECT_TRUE(r.base_mode.has_value());
+  EXPECT_EQ(r.base_mode.last(), std::string("8"));
+  EXPECT_TRUE(r.active_mode.has_value());
+  EXPECT_EQ(r.active_mode.last(), std::string("Running"));
+
+  // 4-byte BaseMode (0x09) and 4-byte ActiveMode (0x02 = "Max") also work
+  std::vector<uint8_t> p4 = {0x21};
+  append_tlv_u32(p4, 0x02, 0x20, 9);
+  append_tlv_u32(p4, 0x07, 0x20, 2);
+  r.send_erv(p4);
+  EXPECT_EQ(r.base_mode.last(), std::string("9"));
+  EXPECT_EQ(r.active_mode.last(), std::string("Max"));
+
+  // Invalid 2-byte BaseMode and 1-byte FaultCode/WarningCode (0xFF) must be rejected
+  std::vector<uint8_t> p_bad = {0x21, 0x02, 0x20, 0x02, 0x0A, 0x00};
+  append_tlv_u8(p_bad, 0x17, 0x00, 0xFF);  // FaultCode len=1 -> must not publish E255
+  append_tlv_u8(p_bad, 0x1A, 0x00, 0xFF);  // WarningCode len=1 -> must not publish W255
+  r.send_erv(p_bad);
+  EXPECT_EQ(r.base_mode.last(), std::string("9"));
+  EXPECT_TRUE(!r.fault_code.has_value());
+  EXPECT_TRUE(!r.warning_code.has_value());
+}
+
+// 20. Complete buffered frame is NOT dropped after a slow loop exceeding FRAME_TIMEOUT
+void test_complete_frame_survives_slow_loop() {
+  TestRig r;
+  r.handshake_and_grant();
+
+  std::vector<uint8_t> payload = {0x21};
+  append_tlv_f32(payload, 0x23, 0x50, 33.5f);
+  auto frame = make_erv_frame(payload);
+
+  // Feed only the 5-byte header first so readHeader() caches m_bHaveHeader = true
+  r.broan.feed(std::vector<uint8_t>(frame.begin(), frame.begin() + 5));
+  r.broan.loop();
+  EXPECT_TRUE(!r.power.has_value());
+
+  // Rest of frame arrives while loop() is stalled > FRAME_TIMEOUT (300ms)
+  r.broan.feed(std::vector<uint8_t>(frame.begin() + 5, frame.end()));
+  test_env::g_millis += FRAME_TIMEOUT + 50;
+  r.broan.loop();
+
+  EXPECT_TRUE(r.power.has_value());
+  EXPECT_NEAR(r.power.last(), 33.5f, 0.01f);
+}
+
 }  // namespace
 
 #define RUN_TEST(fn)            \
@@ -624,6 +681,8 @@ int main() {
   RUN_TEST(test_humidity_and_intermittent_bounds);
   RUN_TEST(test_reset_filter_sequence);
   RUN_TEST(test_update_rate_once_retry_cap);
+  RUN_TEST(test_int_field_accepts_1_and_4_bytes);
+  RUN_TEST(test_complete_frame_survives_slow_loop);
 
   std::cout << "C++ tests: " << g_passed << " passed, " << g_failed << " failed\n";
   return g_failed == 0 ? 0 : 1;
