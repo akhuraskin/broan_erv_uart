@@ -1002,6 +1002,7 @@ std::string BroanComponent::fanModeToString( uint8_t code )
 		case BroanFanMode::Recirculate: return "recirculate";
 		case BroanFanMode::Smart: return "smart";
 		case BroanFanMode::Auto: return "auto";
+		case BroanFanMode::Away: return "away";
 		default:
 			ESP_LOGW(TAG, "Unknown fan mode code 0x%02X", code);
 			return "";
